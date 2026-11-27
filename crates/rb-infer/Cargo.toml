@@ -1,0 +1,11 @@
+[package]
+name = "rb-infer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+rb-core.workspace = true
+ort = { version = "=2.0.0-rc.15", features = ["directml", "half"] }

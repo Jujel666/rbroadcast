@@ -1,0 +1,430 @@
+//! Легкі DSP-блоки, що працюють до/після нейромережі.
+//! Жодних алокацій під час обробки — усе в полях структур.
+
+use rb_core::{db_to_lin, lin_to_db};
+use std::f32::consts::PI;
+
+/// Біквадратний фільтр (Direct Form II transposed), коефіцієнти за RBJ Audio EQ Cookbook.
+#[derive(Clone, Debug)]
+pub struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl Biquad {
+    fn from_raw(b0: f32, b1: f32, b2: f32, a0: f32, a1: f32, a2: f32) -> Self {
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    /// Замінює коефіцієнти, зберігаючи стан (без клацань при плавній зміні).
+    fn set_from(&mut self, other: &Biquad) {
+        self.b0 = other.b0;
+        self.b1 = other.b1;
+        self.b2 = other.b2;
+        self.a1 = other.a1;
+        self.a2 = other.a2;
+    }
+
+    /// ФВЧ 2-го порядку.
+    pub fn highpass(sr: f32, freq: f32, q: f32) -> Self {
+        let w0 = 2.0 * PI * freq / sr;
+        let (sin, cos) = w0.sin_cos();
+        let alpha = sin / (2.0 * q);
+        Self::from_raw(
+            (1.0 + cos) / 2.0,
+            -(1.0 + cos),
+            (1.0 + cos) / 2.0,
+            1.0 + alpha,
+            -2.0 * cos,
+            1.0 - alpha,
+        )
+    }
+
+    /// Смуговий фільтр з 0 dB на центральній частоті (для детекторів).
+    pub fn bandpass(sr: f32, freq: f32, q: f32) -> Self {
+        let w0 = 2.0 * PI * freq / sr;
+        let (sin, cos) = w0.sin_cos();
+        let alpha = sin / (2.0 * q);
+        Self::from_raw(alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cos, 1.0 - alpha)
+    }
+
+    /// Дзвоноподібний (peaking) EQ.
+    pub fn peaking(sr: f32, freq: f32, q: f32, gain_db: f32) -> Self {
+        let a = 10f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * freq / sr;
+        let (sin, cos) = w0.sin_cos();
+        let alpha = sin / (2.0 * q);
+        Self::from_raw(
+            1.0 + alpha * a,
+            -2.0 * cos,
+            1.0 - alpha * a,
+            1.0 + alpha / a,
+            -2.0 * cos,
+            1.0 - alpha / a,
+        )
+    }
+
+    /// Низькочастотна полиця (shelf slope S = 1).
+    pub fn low_shelf(sr: f32, freq: f32, gain_db: f32) -> Self {
+        let a = 10f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * freq / sr;
+        let (sin, cos) = w0.sin_cos();
+        let alpha = sin / 2.0 * std::f32::consts::SQRT_2;
+        let sa = 2.0 * a.sqrt() * alpha;
+        Self::from_raw(
+            a * ((a + 1.0) - (a - 1.0) * cos + sa),
+            2.0 * a * ((a - 1.0) - (a + 1.0) * cos),
+            a * ((a + 1.0) - (a - 1.0) * cos - sa),
+            (a + 1.0) + (a - 1.0) * cos + sa,
+            -2.0 * ((a - 1.0) + (a + 1.0) * cos),
+            (a + 1.0) + (a - 1.0) * cos - sa,
+        )
+    }
+
+    /// Високочастотна полиця (shelf slope S = 1).
+    pub fn high_shelf(sr: f32, freq: f32, gain_db: f32) -> Self {
+        let a = 10f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * freq / sr;
+        let (sin, cos) = w0.sin_cos();
+        let alpha = sin / 2.0 * std::f32::consts::SQRT_2;
+        let sa = 2.0 * a.sqrt() * alpha;
+        Self::from_raw(
+            a * ((a + 1.0) + (a - 1.0) * cos + sa),
+            -2.0 * a * ((a - 1.0) + (a + 1.0) * cos),
+            a * ((a + 1.0) + (a - 1.0) * cos - sa),
+            (a + 1.0) - (a - 1.0) * cos + sa,
+            2.0 * ((a - 1.0) - (a + 1.0) * cos),
+            (a + 1.0) - (a - 1.0) * cos - sa,
+        )
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+/// Коефіцієнт однополюсного згладжування для заданої сталої часу.
+#[inline]
+fn smooth_coef(sr: f32, ms: f32) -> f32 {
+    (-1.0 / (ms * 0.001 * sr)).exp()
+}
+
+/// Динамічна смуга EQ: вирізає резонанс лише тоді, коли він домінує над рештою спектра.
+///
+/// Так прибирається носове «гудіння» (murmur на «м/н» ~250–350 Гц) та «гугнявість»
+/// (~1 кГц), не роблячи голос тоншим на звичайних голосних.
+#[derive(Clone, Debug)]
+pub struct DynamicBand {
+    sr: f32,
+    freq: f32,
+    q: f32,
+    detector: Biquad,
+    filter: Biquad,
+    env_band: f32,
+    env_full: f32,
+    env_coef: f32,
+    /// Поріг: на скільки dB смуга може бути нижче за загальний рівень, перш ніж почнемо різати.
+    pub thresh_db: f32,
+    /// Максимальне вирізання, dB (додатне число).
+    pub max_cut_db: f32,
+    cut_db: f32,
+    applied_db: f32,
+    attack: f32,
+    release: f32,
+    counter: u32,
+}
+
+impl DynamicBand {
+    pub fn new(sr: f32, freq: f32, q: f32, thresh_db: f32, max_cut_db: f32) -> Self {
+        Self {
+            sr,
+            freq,
+            q,
+            detector: Biquad::bandpass(sr, freq, q),
+            filter: Biquad::peaking(sr, freq, q, 0.0),
+            env_band: 0.0,
+            env_full: 0.0,
+            env_coef: smooth_coef(sr, 15.0),
+            thresh_db,
+            max_cut_db,
+            cut_db: 0.0,
+            applied_db: 0.0,
+            // Оновлюємо стан раз на 16 семплів, тому сталі часу перераховано під блок.
+            attack: smooth_coef(sr / 16.0, 10.0),
+            release: smooth_coef(sr / 16.0, 120.0),
+            counter: 0,
+        }
+    }
+
+    pub fn current_cut_db(&self) -> f32 {
+        self.cut_db
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let b = self.detector.process(x);
+        let c = self.env_coef;
+        self.env_band = c * self.env_band + (1.0 - c) * b * b;
+        self.env_full = c * self.env_full + (1.0 - c) * x * x;
+
+        self.counter += 1;
+        if self.counter >= 16 {
+            self.counter = 0;
+            let full_db = 10.0 * self.env_full.max(1e-12).log10();
+            let target = if full_db > -55.0 && self.max_cut_db > 0.0 {
+                let rel_db = 10.0 * (self.env_band.max(1e-12) / self.env_full.max(1e-12)).log10();
+                ((rel_db - self.thresh_db) * 1.5).clamp(0.0, self.max_cut_db)
+            } else {
+                0.0
+            };
+            let k = if target > self.cut_db { self.attack } else { self.release };
+            self.cut_db = target + (self.cut_db - target) * k;
+            // Перераховуємо фільтр лише коли зміна відчутна (економія CPU).
+            if (self.cut_db - self.applied_db).abs() > 0.05 {
+                self.applied_db = self.cut_db;
+                let nf = Biquad::peaking(self.sr, self.freq, self.q, -self.cut_db);
+                self.filter.set_from(&nf);
+            }
+        }
+        self.filter.process(x)
+    }
+}
+
+/// М'який компресор з плавним коліном: вирівнює гучність, голос звучить «зібраніше» і м'якше.
+#[derive(Clone, Debug)]
+pub struct Compressor {
+    thresh_db: f32,
+    ratio: f32,
+    knee_db: f32,
+    makeup: f32,
+    attack: f32,
+    release: f32,
+    env_db: f32,
+}
+
+impl Compressor {
+    pub fn new(sr: f32, thresh_db: f32, ratio: f32, knee_db: f32, makeup_db: f32) -> Self {
+        Self {
+            thresh_db,
+            ratio,
+            knee_db,
+            makeup: db_to_lin(makeup_db),
+            attack: smooth_coef(sr, 8.0),
+            release: smooth_coef(sr, 150.0),
+            env_db: -120.0,
+        }
+    }
+
+    #[inline]
+    fn gain_reduction_db(&self, lvl: f32) -> f32 {
+        let over = lvl - self.thresh_db;
+        let slope = 1.0 - 1.0 / self.ratio;
+        if 2.0 * over < -self.knee_db {
+            0.0
+        } else if 2.0 * over > self.knee_db {
+            slope * over
+        } else {
+            let t = over + self.knee_db / 2.0;
+            slope * t * t / (2.0 * self.knee_db)
+        }
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let lvl = lin_to_db(x.abs());
+        let k = if lvl > self.env_db { self.attack } else { self.release };
+        self.env_db = lvl + (self.env_db - lvl) * k;
+        x * db_to_lin(-self.gain_reduction_db(self.env_db)) * self.makeup
+    }
+}
+
+/// М'яка «лампова» сатурація: асиметричний tanh дає переважно парні гармоніки,
+/// які звучать тепло й «оксамитово». Після неї стоїть DC-блокер, бо асиметрія
+/// зсуває постійну складову.
+#[derive(Clone, Debug)]
+pub struct TubeSaturator {
+    drive: f32,
+    bias: f32,
+    offset: f32,
+    norm: f32,
+    mix: f32,
+    dc_x1: f32,
+    dc_y1: f32,
+    dc_r: f32,
+}
+
+impl TubeSaturator {
+    pub fn new(sr: f32) -> Self {
+        let mut s = Self {
+            drive: 1.0,
+            bias: 0.15,
+            offset: 0.0,
+            norm: 1.0,
+            mix: 0.0,
+            dc_x1: 0.0,
+            dc_y1: 0.0,
+            dc_r: (-2.0 * PI * 15.0 / sr).exp(),
+        };
+        s.set_amount(0.0);
+        s
+    }
+
+    /// amount 0..1: 0 — вимкнено, 1 — помітне «лампове» забарвлення.
+    pub fn set_amount(&mut self, amount: f32) {
+        let a = amount.clamp(0.0, 1.0);
+        self.drive = 1.0 + 3.0 * a;
+        self.mix = 0.45 * a;
+        self.offset = (self.drive * self.bias).tanh();
+        // Нахил кривої в нулі = sech²(drive·bias); ділимо на нього, щоб тихий сигнал
+        // проходив з тим самим рівнем, а змінювався лише тембр.
+        self.norm = 1.0 / (1.0 - self.offset * self.offset);
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        if self.mix <= 0.0 {
+            return x;
+        }
+        let wet = ((self.drive * (x + self.bias)).tanh() - self.offset) * self.norm / self.drive;
+        let y = x + self.mix * (wet - x);
+        // DC-блокер: y[n] = x[n] - x[n-1] + R*y[n-1]
+        let out = y - self.dc_x1 + self.dc_r * self.dc_y1;
+        self.dc_x1 = y;
+        self.dc_y1 = out;
+        out
+    }
+}
+
+/// Простий пік-лімітер з миттєвою атакою та плавним відпусканням.
+/// Не дає голосу «перевантажити» стрім при крику.
+#[derive(Clone, Debug)]
+pub struct Limiter {
+    ceiling: f32,
+    release: f32,
+    gain: f32,
+}
+
+impl Limiter {
+    pub fn new(sr: f32, ceiling_db: f32, release_ms: f32) -> Self {
+        Self {
+            ceiling: db_to_lin(ceiling_db),
+            release: smooth_coef(sr, release_ms),
+            gain: 1.0,
+        }
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let peak = x.abs();
+        let target = if peak * self.gain > self.ceiling {
+            self.ceiling / peak
+        } else {
+            1.0
+        };
+        if target < self.gain {
+            self.gain = target;
+        } else {
+            self.gain = target + (self.gain - target) * self.release;
+        }
+        x * self.gain
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rms_after<F: FnMut(f32) -> f32>(freq: f32, amp: f32, mut f: F) -> f32 {
+        let sr = 48_000.0;
+        let n = 48_000;
+        let mut acc = 0.0;
+        for i in 0..n {
+            let y = f(amp * (2.0 * PI * freq * i as f32 / sr).sin());
+            if i > n / 2 {
+                acc += y * y;
+            }
+        }
+        (acc / (n / 2) as f32).sqrt()
+    }
+
+    #[test]
+    fn peaking_gain_at_center() {
+        let mut p = Biquad::peaking(48_000.0, 1000.0, 1.0, -6.0);
+        let r = rms_after(1000.0, 1.0, |x| p.process(x));
+        let db = lin_to_db(r / std::f32::consts::FRAC_1_SQRT_2);
+        assert!((db + 6.0).abs() < 0.3, "{db}");
+    }
+
+    #[test]
+    fn shelves_have_expected_gain() {
+        let mut lo = Biquad::low_shelf(48_000.0, 150.0, 3.0);
+        let r = rms_after(40.0, 1.0, |x| lo.process(x));
+        assert!((lin_to_db(r / std::f32::consts::FRAC_1_SQRT_2) - 3.0).abs() < 0.4);
+        let mut hi = Biquad::high_shelf(48_000.0, 6000.0, -3.0);
+        let r = rms_after(18_000.0, 1.0, |x| hi.process(x));
+        assert!((lin_to_db(r / std::f32::consts::FRAC_1_SQRT_2) + 3.0).abs() < 0.4);
+    }
+
+    #[test]
+    fn dynamic_band_cuts_dominant_resonance_only() {
+        // Тон саме в смузі «носового гудіння» → має різатися.
+        let mut d = DynamicBand::new(48_000.0, 300.0, 1.4, -5.0, 6.0);
+        let _ = rms_after(300.0, 0.3, |x| d.process(x));
+        assert!(d.current_cut_db() > 5.0, "cut {}", d.current_cut_db());
+        // Тон далеко від смуги → не чіпаємо.
+        let mut d = DynamicBand::new(48_000.0, 300.0, 1.4, -5.0, 6.0);
+        let _ = rms_after(2500.0, 0.3, |x| d.process(x));
+        assert!(d.current_cut_db() < 0.5, "cut {}", d.current_cut_db());
+    }
+
+    #[test]
+    fn saturator_adds_harmonics_without_dc_or_level_jump() {
+        let sr = 48_000.0;
+        let mut s = TubeSaturator::new(sr);
+        s.set_amount(1.0);
+        let n = 48_000;
+        let (mut sum, mut h2_re, mut h2_im, mut pow_in, mut pow_out) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for i in 0..n {
+            let t = i as f32 / sr;
+            let x = 0.3 * (2.0 * PI * 200.0 * t).sin();
+            let y = s.process(x);
+            if i > n / 2 {
+                sum += y;
+                h2_re += y * (2.0 * PI * 400.0 * t).cos();
+                h2_im += y * (2.0 * PI * 400.0 * t).sin();
+                pow_in += x * x;
+                pow_out += y * y;
+            }
+        }
+        let m = (n / 2) as f32;
+        let h2 = 2.0 * (h2_re * h2_re + h2_im * h2_im).sqrt() / m;
+        assert!((sum / m).abs() < 1e-3, "DC {}", sum / m);
+        assert!(h2 > 0.002, "друга гармоніка {h2}");
+        let ratio_db = 10.0 * (pow_out / pow_in).log10();
+        assert!(ratio_db.abs() < 1.5, "зміна рівня {ratio_db} dB");
+    }
+
+    #[test]
+    fn compressor_reduces_loud_signal() {
+        let mut c = Compressor::new(48_000.0, -26.0, 2.5, 8.0, 0.0);
+        let loud = rms_after(500.0, 0.5, |x| c.process(x));
+        assert!(loud < 0.5 * std::f32::consts::FRAC_1_SQRT_2 * 0.6);
+    }
+}

@@ -1,0 +1,125 @@
+# rbroadcast
+
+Аналог NVIDIA Broadcast на Rust. Архітектура — [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Щоденне використання
+
+Запусти `target\release\rbroadcast.exe` (подвійний клік). Відкриється вікно з вкладками:
+
+- **Мікрофон** — вибір мікрофона, шумодав, бархатність, носове гудіння, теплота, м'якість, метри рівня.
+  У Discord/OBS обери мікрофон «CABLE Output (VB-Audio Virtual Cable)».
+- **Камера** — фон (розмиття / видалення / заміна), прев'ю, віртуальна камера «rbroadcast Camera».
+- **Загальне** — автозапуск з Windows, закриття в трей, ігровий режим, встановлення віртуальної камери.
+
+Налаштування зберігаються автоматично в `%APPDATA%\rbroadcast\config.toml`.
+Закриття вікна ховає програму в трей (подвійний клік по значку — показати; меню — вимкнути шумодав/камеру, вийти).
+
+Ігровий режим «Авто»: коли гра навантажує GPU ≥ 88% понад 3 с — нейромережа переходить на половинну
+роздільність; повертається після 10 с < 65%. Коли вікно сховане і камеру ніхто не дивиться — обробка відео
+стає на паузу (≈0.4 ядра CPU замість ≈2).
+
+## Моделі
+
+Моделі не зберігаються в git. Завантаж у папку `models\`:
+
+```powershell
+New-Item -ItemType Directory -Force models
+Invoke-WebRequest https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp16.onnx -OutFile models\rvm_mobilenetv3_fp16.onnx
+```
+
+DeepFilterNet3 вбудовується в бінарник під час збірки.
+
+## Збірка
+
+```powershell
+cargo build --release
+```
+
+Бінарник: `target\release\rbroadcast.exe`.
+
+## Етап 1: шумодав мікрофона
+
+```powershell
+# список пристроїв
+.\target\release\rbroadcast.exe devices
+
+# мікрофон fifine -> DeepFilterNet3 -> VB-Cable
+.\target\release\rbroadcast.exe audio -i fifine
+```
+
+Далі в OBS / Discord / грі вибери мікрофон **CABLE Output (VB-Audio Virtual Cable)**.
+
+Почути себе: Панель керування → Звук → Запис → CABLE Output → Властивості →
+Прослуховування → «Прослуховувати цей пристрій».
+
+Параметри:
+
+| Параметр          | Опис                                                        |
+|-------------------|-------------------------------------------------------------|
+| `-s, --strength`  | Сила придушення в dB (за замовч. 53; 100 = максимум)         |
+| `-n, --natural`   | Природність 0..1: домішок оригінального голосу під час мови (0.33) |
+| `-v, --velvet`    | Бархатність 0..1: тіло 220 Гц, м'який верх, лампова сатурація (0.5) |
+| `--nasal`         | Придушення носового гудіння/гугнявості 0..1 (0.6, 0 = вимк.) |
+| `--warmth`        | Теплота, dB — підйом низу ~150 Гц (1.5)                      |
+| `--soft`          | М'якість, dB — зрізання верху від 6 кГц (2.5)                |
+| `--no-comp`       | Вимкнути компресор                                           |
+| `-g, --gain`      | Підсилення на виході, dB                                     |
+| `--bypass`        | Без шумодава (для порівняння A/B)                            |
+| `--latency`       | Буфер між мікрофоном і виходом, мс (за замовчуванням 20)     |
+
+## Етап 2: камера
+
+```powershell
+# вікно перегляду (C920, 1920x1080 @ 30 fps MJPEG)
+.\target\release\rbroadcast.exe camera
+
+# камери та всі їх режими
+.\target\release\rbroadcast.exe camera --list
+
+# зберегти кадр / заміряти fps без вікна
+.\target\release\rbroadcast.exe camera --snapshot frame.png
+.\target\release\rbroadcast.exe camera --bench 5
+```
+
+Інша роздільність: `--width 1280 --height 720 --fps 30`.
+
+## Етап 3: ефекти фону (RVM на GPU)
+
+```powershell
+# вікно з керуванням: розмиття / видалення / заміна
+.\target\release\rbroadcast.exe camera
+
+# одразу з потрібним ефектом
+.\target\release\rbroadcast.exe camera -e remove
+.\target\release\rbroadcast.exe camera -e replace --bg-image D:\bg.jpg
+.\target\release\rbroadcast.exe camera -e blur --blur 0.8
+
+# заміри швидкості
+.\target\release\rbroadcast.exe camera --bench 10
+```
+
+- Модель: `models\rvm_mobilenetv3_fp16.onnx` (FP16 → тензорні ядра через DirectML).
+  Для порівняння є FP32: `--model models\rvm_mobilenetv3_fp32.onnx`.
+- `RB_INFER_SCALE=2` — рахувати мережу на половинній роздільності (швидше, трохи менше деталей).
+- `--cpu` — резервний режим без GPU.
+
+## Етап 4: віртуальна камера
+
+```powershell
+# один раз (права адміністратора): копіює DLL у C:\Program Files\rbroadcast і реєструє її
+.\target\release\rbroadcast.exe vcam install
+
+# статус / видалення
+.\target\release\rbroadcast.exe vcam status
+.\target\release\rbroadcast.exe vcam uninstall
+```
+
+Поки працює `rbroadcast` (вікно камери), у системі є камера **rbroadcast Camera** —
+вибери її в OBS / Discord / браузері. Формат: NV12 1920x1080 @ 30 fps.
+Якщо програму закрито під час використання камери — показується заставка (сірий кадр зі смугою).
+Журнал DLL: `C:\ProgramData\rbroadcast\vcam.log`.
+Після перезбирання `rb_vcam.dll` знову виконай `vcam install`, щоб оновити копію в Program Files.
+
+Заміри (RTX 4070 Ti SUPER, 1080p): ефект 29.7 fps (= fps камери), нейромережа ~11 мс,
+композит ~7 мс, затримка камера→результат ~26 мс.
+Апаратне декодування MJPEG через MF (`RB_CAM_HW=1`) на цій системі зависає, тому вимкнене.

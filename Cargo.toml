@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rb-core",
+    "crates/rb-audio",
+    "crates/rb-video",
+    "crates/rb-infer",
+    "crates/rb-vcam",
+    "crates/rb-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+rb-core = { path = "crates/rb-core" }
+rb-audio = { path = "crates/rb-audio" }
+rb-video = { path = "crates/rb-video" }
+rb-infer = { path = "crates/rb-infer" }
+anyhow = "1"
+thiserror = "1"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = 1
+
+# Аудіо/DSP код має бути швидким навіть у debug-збірці
+[profile.dev.package."*"]
+opt-level = 3
