@@ -7,3 +7,7 @@
 # Тимчасові файли
 *.tmp
 *.toml.tmp
+
+# Інсталятор
+/dist
+/installer/stage

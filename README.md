@@ -18,6 +18,16 @@
 роздільність; повертається після 10 с < 65%. Коли вікно сховане і камеру ніхто не дивиться — обробка відео
 стає на паузу (≈0.4 ядра CPU замість ≈2).
 
+## Інсталятор
+
+```powershell
+# потрібен Inno Setup 6: winget install JRSoftware.InnoSetup
+powershell -ExecutionPolicy Bypass -File installer\build.ps1
+```
+
+Результат: `dist\rbroadcast-setup-<версія>.exe` — ставить у Program Files, реєструє віртуальну камеру,
+ярлики, автозапуск, видалення через «Програми». VB-Cable ставиться окремо.
+
 ## Моделі
 
 Моделі не зберігаються в git. Завантаж у папку `models\`:

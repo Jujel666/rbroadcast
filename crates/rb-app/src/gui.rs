@@ -48,6 +48,7 @@ pub fn run(model: Option<std::path::PathBuf>, minimized: bool) -> Result<()> {
             .with_title("rbroadcast")
             .with_inner_size([1280.0, 760.0])
             .with_min_inner_size([900.0, 560.0])
+            .with_icon(egui::IconData { rgba: icon_rgba(64), width: 64, height: 64 })
             .with_visible(!minimized),
         ..Default::default()
     };
@@ -94,26 +95,30 @@ struct App {
     status: String,
 }
 
-fn tray_icon_image() -> Icon {
-    // Простий значок 32x32: зелене коло з темним «об'єктивом».
-    let n = 32usize;
+/// Значок програми (той самий дизайн, що й assets\rbroadcast.ico): зелене коло з темним
+/// «об'єктивом». Згладжування країв — через покриття пікселя.
+fn icon_rgba(n: usize) -> Vec<u8> {
     let mut rgba = vec![0u8; n * n * 4];
+    let c = (n as f32 - 1.0) / 2.0;
+    let (outer, inner) = (n as f32 * 0.47, n as f32 * 0.20);
     for y in 0..n {
         for x in 0..n {
-            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
-            let r = (dx * dx + dy * dy).sqrt();
+            let r = ((x as f32 - c).powi(2) + (y as f32 - c).powi(2)).sqrt();
             let i = (y * n + x) * 4;
-            let (c, a) = if r < 6.0 {
-                ([20, 30, 25], 255)
-            } else if r < 15.0 {
-                ([60, 200, 120], 255)
-            } else {
-                ([0, 0, 0], 0)
-            };
-            rgba[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], a]);
+            let a_out = (outer - r + 0.5).clamp(0.0, 1.0);
+            let t = (inner - r + 0.5).clamp(0.0, 1.0); // 1 = всередині об'єктива
+            let col = |g: f32, d: f32| (g * (1.0 - t) + d * t) as u8;
+            rgba[i] = col(60.0, 20.0);
+            rgba[i + 1] = col(200.0, 30.0);
+            rgba[i + 2] = col(120.0, 25.0);
+            rgba[i + 3] = (a_out * 255.0) as u8;
         }
     }
-    Icon::from_rgba(rgba, n as u32, n as u32).expect("icon")
+    rgba
+}
+
+fn tray_icon_image() -> Icon {
+    Icon::from_rgba(icon_rgba(32), 32, 32).expect("icon")
 }
 
 fn build_tray(cfg: &Config) -> Result<TrayItems> {

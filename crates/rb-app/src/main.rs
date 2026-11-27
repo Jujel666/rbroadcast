@@ -1,5 +1,8 @@
-//! UI (egui), трей, оркестрація пайплайнів.
-//! Поки що — консольний режим для етапу 1 (аудіо).
+//! rbroadcast: головне вікно (egui), трей, оркестрація пайплайнів + діагностичні CLI-команди.
+
+// Release-збірка — GUI-програма без чорного вікна консолі. Якщо exe запущено з терміналу
+// з командою (`rbroadcast vcam status`), підключаємось до консолі батьківського процесу.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::io::Write;
 use std::sync::atomic::Ordering;
@@ -119,19 +122,38 @@ enum Cmd {
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // Є консоль батьківського процесу (запуск з терміналу) — пишемо туди; інакше журнал у файл.
+    let has_console =
+        unsafe { windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS) }
+            .is_ok()
+            || cfg!(debug_assertions);
+    let mut logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    if !has_console {
+        let path = config::path().with_file_name("rbroadcast.log");
+        let _ = std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
+        if let Ok(f) = std::fs::File::create(&path) {
+            logger.target(env_logger::Target::Pipe(Box::new(f)));
+        }
+    }
+    logger.init();
+
     let cli = Cli::parse();
-    let interactive = cli.cmd.is_none();
+    let gui_mode = cli.cmd.is_none();
     let result = match cli.cmd {
         None => gui::run(find_model("rvm_mobilenetv3_fp16.onnx").ok(), cli.minimized),
         Some(cmd) => run(cmd),
     };
     if let Err(e) = result {
-        eprintln!("\nПомилка: {e:#}");
-        if interactive {
-            // Запуск подвійним кліком: не даємо консолі закритися, поки не прочитаєш помилку.
-            eprintln!("\nНатисни Enter, щоб закрити…");
-            let _ = std::io::stdin().read_line(&mut String::new());
+        log::error!("{e:#}");
+        if gui_mode || !has_console {
+            // Консолі немає — показуємо помилку вікном, щоб вона не зникла непомітно.
+            let _ = rfd::MessageDialog::new()
+                .set_title("rbroadcast — помилка")
+                .set_description(format!("{e:#}"))
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+        } else {
+            eprintln!("\nПомилка: {e:#}");
         }
         std::process::exit(1);
     }
