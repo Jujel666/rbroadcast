@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct Config {
     pub audio: AudioCfg,
@@ -123,12 +123,6 @@ pub struct GeneralCfg {
 impl Default for GeneralCfg {
     fn default() -> Self {
         Self { game_mode: GameMode::Auto, close_to_tray: true }
-    }
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self { audio: AudioCfg::default(), video: VideoCfg::default(), general: GeneralCfg::default() }
     }
 }
 

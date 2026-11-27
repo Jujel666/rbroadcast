@@ -11,6 +11,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 windows-core = "0.62"
+# Лише для перетворення BGRA→NV12 на боці програми (DLL його не використовує).
+rayon = "1"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Media_KernelStreaming",

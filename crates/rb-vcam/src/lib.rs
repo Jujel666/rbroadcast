@@ -41,10 +41,18 @@ pub const CAMERA_NAME: &str = "rbroadcast Camera";
 
 static MODULE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
-/// Журнал DLL: C:\ProgramData\rbroadcast\vcam.log (якщо папка існує і доступна).
+/// Папка спільних даних (%ProgramData%\rbroadcast) — Windows може стояти не на диску C:.
+pub fn data_dir() -> std::path::PathBuf {
+    std::env::var_os("ProgramData")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"))
+        .join("rbroadcast")
+}
+
+/// Журнал DLL: %ProgramData%\rbroadcast\vcam.log (якщо папка існує і доступна).
 pub(crate) fn log(msg: &str) {
     use std::io::Write;
-    let path = r"C:\ProgramData\rbroadcast\vcam.log";
+    let path = data_dir().join("vcam.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
         let _ = writeln!(f, "[{}] pid {} {msg}", shm::now_ms(), std::process::id());
     }

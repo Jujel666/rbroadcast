@@ -94,7 +94,7 @@ impl MediaStream {
     /// Заповнює буфер кадром: зі спільної пам'яті, або заставкою «немає сигналу».
     fn fill(&self, dst: &mut [u8]) {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
-        if st.shm.is_none() && st.shm_retry.map_or(true, |t| t.elapsed() > Duration::from_secs(1)) {
+        if st.shm.is_none() && st.shm_retry.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
             st.shm_retry = Some(Instant::now());
             match Shared::create() {
                 Ok(s) => {
@@ -104,7 +104,7 @@ impl MediaStream {
                 Err(e) => crate::log(&format!("спільна пам'ять: {e}")),
             }
         }
-        let ok = st.shm.as_ref().map_or(false, |s| s.read(dst, 1000));
+        let ok = st.shm.as_ref().is_some_and(|s| s.read(dst, 1000));
         if !ok {
             placeholder(dst, st.frames);
         }

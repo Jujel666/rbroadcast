@@ -60,19 +60,20 @@ impl VoiceChain {
             self.murmur.max_cut_db = MURMUR_MAX_DB * n;
             self.honk.max_cut_db = HONK_MAX_DB * n;
         }
+        // Коефіцієнти міняємо зі збереженням стану фільтра — без клацань під час руху повзунка.
         if warmth_db != self.cur[1] {
             self.cur[1] = warmth_db;
-            self.warmth = Biquad::low_shelf(self.sr, 150.0, warmth_db.clamp(-6.0, 6.0));
+            self.warmth.set_from(&Biquad::low_shelf(self.sr, 150.0, warmth_db.clamp(-6.0, 6.0)));
         }
         if soft_db != self.cur[2] {
             self.cur[2] = soft_db;
-            self.soft = Biquad::high_shelf(self.sr, 6000.0, -soft_db.clamp(-6.0, 9.0));
+            self.soft.set_from(&Biquad::high_shelf(self.sr, 6000.0, -soft_db.clamp(-6.0, 9.0)));
         }
         if velvet != self.cur[3] {
             self.cur[3] = velvet;
             let v = velvet.clamp(0.0, 1.0);
-            self.body = Biquad::peaking(self.sr, 220.0, 0.9, 3.0 * v);
-            self.smooth = Biquad::peaking(self.sr, 3500.0, 1.2, -2.5 * v);
+            self.body.set_from(&Biquad::peaking(self.sr, 220.0, 0.9, 3.0 * v));
+            self.smooth.set_from(&Biquad::peaking(self.sr, 3500.0, 1.2, -2.5 * v));
             self.tube.set_amount(v);
         }
         self.comp_on = comp_on;

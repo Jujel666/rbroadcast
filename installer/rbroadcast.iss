@@ -52,6 +52,8 @@ Name: "{autodesktop}\rbroadcast"; Filename: "{app}\rbroadcast.exe"; Tasks: deskt
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "rbroadcast"; ValueData: """{app}\rbroadcast.exe"" --minimized"; Tasks: autostart; Flags: uninsdeletevalue
+; Автозапуск, увімкнений пізніше в самій програмі, теж прибираємо при видаленні.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "rbroadcast"; Flags: uninsdeletevalue dontcreatekey
 
 [Run]
 ; Служба Frame Server (LOCAL SERVICE) читає DLL і пише журнал віртуальної камери

@@ -256,7 +256,8 @@ fn compose_loop(
     while let Ok(job) = rx.recv() {
         let tc = Instant::now();
         if job.mode == BgMode::Off {
-            output.publish((*job.frame).clone());
+            // Без ефекту — той самий кадр камери, без копіювання 8 MB.
+            output.publish_arc(job.frame.clone());
         } else {
             let out = comp.compose(&job.frame, &job.alpha, job.mode, &settings);
             output.publish(out);
@@ -351,16 +352,16 @@ impl Compositor {
             BgMode::Remove => {
                 let [r, g, b] = *s.remove_color.lock().unwrap();
                 let bg = [b as f32, g as f32, r as f32];
-                blend_rows(&mut out, f, &alpha, w, |_, _, c| bg[c]);
+                blend_rows(&mut out, f, alpha, w, |_, _, c| bg[c]);
             }
             BgMode::Replace => {
                 let img = s.replace_image.lock().unwrap().clone();
                 match img {
                     Some(img) => {
                         let bg = self.fit_replace(&img, w, h);
-                        blend_rows(&mut out, f, &alpha, w, |x, y, c| bg[(y * w + x) * 4 + c] as f32);
+                        blend_rows(&mut out, f, alpha, w, |x, y, c| bg[(y * w + x) * 4 + c] as f32);
                     }
-                    None => blend_rows(&mut out, f, &alpha, w, |_, _, _| 24.0),
+                    None => blend_rows(&mut out, f, alpha, w, |_, _, _| 24.0),
                 }
             }
             BgMode::Off => out.copy_from_slice(&f.data),
@@ -473,7 +474,7 @@ where
 }
 
 /// Box blur для 3-канального зображення (горизонталь + вертикаль), ковзна сума — O(1) на піксель.
-fn box_blur(img: &mut Vec<f32>, tmp: &mut Vec<f32>, w: usize, h: usize, r: usize) {
+fn box_blur(img: &mut [f32], tmp: &mut Vec<f32>, w: usize, h: usize, r: usize) {
     tmp.resize(img.len(), 0.0);
     blur_pass::<3>(img, tmp, w, h, r, true);
     blur_pass::<3>(tmp, img, w, h, r, false);
@@ -481,7 +482,7 @@ fn box_blur(img: &mut Vec<f32>, tmp: &mut Vec<f32>, w: usize, h: usize, r: usize
 
 /// Box blur для одноканальної маски.
 #[cfg(test)]
-fn box_blur_1(img: &mut Vec<f32>, tmp: &mut Vec<f32>, w: usize, h: usize, r: usize) {
+fn box_blur_1(img: &mut [f32], tmp: &mut Vec<f32>, w: usize, h: usize, r: usize) {
     tmp.resize(img.len(), 0.0);
     blur_pass::<1>(img, tmp, w, h, r, true);
     blur_pass::<1>(tmp, img, w, h, r, false);

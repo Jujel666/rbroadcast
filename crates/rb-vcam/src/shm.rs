@@ -7,10 +7,12 @@
 //! Формат кадру — NV12 1920x1080 (найсумісніший формат для програм, що читають камеру).
 //! Синхронізація — seqlock: лічильник непарний під час запису, парний — коли кадр цілісний.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicU64, Ordering};
+
+use rayon::prelude::*;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -86,7 +88,10 @@ impl Shared {
                 0,
                 TOTAL_BYTES as u32,
                 SHM_NAME,
-            )?;
+            );
+            // Дескриптор виділено через LocalAlloc — звільняємо (інакше витік на кожну спробу).
+            let _ = LocalFree(Some(HLOCAL(psd.0)));
+            let handle = handle?;
             let s = Self::map(handle)?;
             let h = s.header_mut();
             if (*h).magic != MAGIC {
@@ -139,6 +144,7 @@ impl Shared {
         }
         let h = self.header();
         h.seq.fetch_add(1, Ordering::AcqRel); // непарний: йде запис
+        fence(Ordering::Release);
         unsafe { std::ptr::copy_nonoverlapping(nv12.as_ptr(), self.data_ptr(), FRAME_BYTES) };
         h.write_ms.store(now_ms(), Ordering::Release);
         h.seq.fetch_add(1, Ordering::AcqRel); // парний: кадр цілісний
@@ -158,23 +164,27 @@ impl Shared {
         }
         let h = self.header();
         h.read_ms.store(now_ms(), Ordering::Release);
-        for _ in 0..4 {
+        // Запис кадру триває ~1 мс; чекаємо до 15 мс, щоб не показати заставку замість кадру.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(15);
+        loop {
             let s1 = h.seq.load(Ordering::Acquire);
             if s1 == 0 {
                 return false;
             }
-            if s1 & 1 == 1 {
-                std::thread::yield_now();
-                continue;
+            if s1 & 1 == 0 {
+                unsafe { std::ptr::copy_nonoverlapping(self.data_ptr(), dst.as_mut_ptr(), FRAME_BYTES) };
+                // Читання даних не повинне переміститися після повторної перевірки лічильника.
+                fence(Ordering::Acquire);
+                if h.seq.load(Ordering::Relaxed) == s1 {
+                    let age = now_ms().saturating_sub(h.write_ms.load(Ordering::Acquire));
+                    return age <= stale_ms;
+                }
             }
-            unsafe { std::ptr::copy_nonoverlapping(self.data_ptr(), dst.as_mut_ptr(), FRAME_BYTES) };
-            let s2 = h.seq.load(Ordering::Acquire);
-            if s1 == s2 {
-                let age = now_ms().saturating_sub(h.write_ms.load(Ordering::Acquire));
-                return age <= stale_ms;
+            if std::time::Instant::now() >= deadline {
+                return false;
             }
+            std::thread::yield_now();
         }
-        false
     }
 }
 
@@ -196,34 +206,38 @@ pub fn bgra_to_nv12(src: &[u8], sw: usize, sh: usize, dst: &mut [u8]) {
     }
     let (y_plane, uv_plane) = dst.split_at_mut(w * h);
     let same = sw == w && sh == h;
-    let px = |x: usize, y: usize| -> (i32, i32, i32) {
-        let (xx, yy) = if same { (x, y) } else { (x * sw / w, y * sh / h) };
-        let i = (yy * sw + xx) * 4;
-        (src[i + 2] as i32, src[i + 1] as i32, src[i] as i32)
-    };
-    for y in 0..h {
-        let row = &mut y_plane[y * w..(y + 1) * w];
-        for (x, out) in row.iter_mut().enumerate() {
-            let (r, g, b) = px(x, y);
-            *out = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
-        }
-    }
-    for y in 0..h / 2 {
-        let row = &mut uv_plane[y * w..(y + 1) * w];
-        for x in 0..w / 2 {
-            // Середнє 2x2 для кольоровості.
-            let mut acc = (0, 0, 0);
-            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                let (r, g, b) = px(x * 2 + dx, y * 2 + dy);
-                acc.0 += r;
-                acc.1 += g;
-                acc.2 += b;
+    // Таблиця відповідності стовпців (для масштабування) — одна на весь кадр.
+    let xs: Vec<usize> = (0..w).map(|x| if same { x } else { x * sw / w } * 4).collect();
+    let luma = |r: i32, g: i32, b: i32| (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
+    // Один прохід на пару рядків: Y для обох рядків і UV (середнє 2x2) для них; пари — паралельно.
+    y_plane
+        .par_chunks_mut(2 * w)
+        .zip(uv_plane[..w * h / 2].par_chunks_mut(w))
+        .enumerate()
+        .for_each(|(py, (yy, uv))| {
+            let (y0, y1) = yy.split_at_mut(w);
+            let row = |y: usize| {
+                let sy = if same { y } else { y * sh / h };
+                &src[sy * sw * 4..(sy + 1) * sw * 4]
+            };
+            let (r0, r1) = (row(py * 2), row(py * 2 + 1));
+            for x in (0..w).step_by(2) {
+                let mut acc = [0i32; 3];
+                for (src_row, out) in [(r0, &mut *y0), (r1, &mut *y1)] {
+                    for dx in 0..2 {
+                        let i = xs[x + dx];
+                        let (r, g, b) = (src_row[i + 2] as i32, src_row[i + 1] as i32, src_row[i] as i32);
+                        out[x + dx] = luma(r, g, b);
+                        acc[0] += r;
+                        acc[1] += g;
+                        acc[2] += b;
+                    }
+                }
+                let (r, g, b) = (acc[0] >> 2, acc[1] >> 2, acc[2] >> 2);
+                uv[x] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                uv[x + 1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
             }
-            let (r, g, b) = (acc.0 / 4, acc.1 / 4, acc.2 / 4);
-            row[x * 2] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-            row[x * 2 + 1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-        }
-    }
+        });
 }
 
 #[cfg(test)]
@@ -247,5 +261,9 @@ mod tests {
         let red: Vec<u8> = (0..w * h).flat_map(|_| [0, 0, 255, 255]).collect();
         bgra_to_nv12(&red, w, h, &mut dst);
         assert!(dst[w * h + 1] > 200, "V червоного {}", dst[w * h + 1]);
+        // Інший розмір (720p) масштабується без виходу за межі.
+        let small = vec![255u8; 1280 * 720 * 4];
+        bgra_to_nv12(&small, 1280, 720, &mut dst);
+        assert!((dst[FRAME_BYTES - w * h / 2 - 1] as i32 - 235).abs() <= 1);
     }
 }

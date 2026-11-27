@@ -41,7 +41,7 @@ struct TrayItems {
     quit: MenuItem,
 }
 
-pub fn run(model: Option<std::path::PathBuf>, minimized: bool) -> Result<()> {
+pub fn run(model: Option<std::path::PathBuf>, minimized: bool, instance: Option<crate::instance::Instance>) -> Result<()> {
     let cfg = Config::load();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -64,6 +64,14 @@ pub fn run(model: Option<std::path::PathBuf>, minimized: bool) -> Result<()> {
                 let _ = tx_m.send(TrayMsg::Menu(e.id));
                 ctx.request_repaint();
             })));
+            // Повторний запуск програми (ярлик) — показуємо вже запущене вікно.
+            if let Some(inst) = &instance {
+                let (ctx, tx) = (cc.egui_ctx.clone(), tx.clone());
+                inst.on_show(move || {
+                    let _ = tx.send(TrayMsg::Show);
+                    ctx.request_repaint();
+                });
+            }
             let ctx = cc.egui_ctx.clone();
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
                 if matches!(e, TrayIconEvent::DoubleClick { .. }) {
@@ -71,7 +79,7 @@ pub fn run(model: Option<std::path::PathBuf>, minimized: bool) -> Result<()> {
                     ctx.request_repaint();
                 }
             }));
-            Ok(Box::new(App::new(cfg, model, minimized, rx)?))
+            Ok(Box::new(App::new(cfg, model, minimized, rx, instance)?))
         }),
     )
     .map_err(|e| anyhow::anyhow!("вікно: {e}"))
@@ -93,6 +101,9 @@ struct App {
     tex_gen: u64,
     rgba: Vec<u8>,
     status: String,
+    /// Результат встановлення віртуальної камери (виконується у фоні — чекає на UAC).
+    install_rx: Option<Receiver<String>>,
+    _instance: Option<crate::instance::Instance>,
 }
 
 /// Значок програми (той самий дизайн, що й assets\rbroadcast.ico): зелене коло з темним
@@ -149,7 +160,13 @@ fn refresh_devices(devices: Arc<Mutex<Devices>>) {
 }
 
 impl App {
-    fn new(cfg: Config, model: Option<std::path::PathBuf>, minimized: bool, tray_rx: Receiver<TrayMsg>) -> Result<Self> {
+    fn new(
+        cfg: Config,
+        model: Option<std::path::PathBuf>,
+        minimized: bool,
+        tray_rx: Receiver<TrayMsg>,
+        instance: Option<crate::instance::Instance>,
+    ) -> Result<Self> {
         let mut engine = Engine::new(model);
         engine.apply(&cfg);
         let tray = match build_tray(&cfg) {
@@ -177,6 +194,8 @@ impl App {
             tex_gen: 0,
             rgba: Vec::new(),
             status: String::new(),
+            install_rx: None,
+            _instance: instance,
         })
     }
 
@@ -485,15 +504,29 @@ impl App {
         };
         ui.add_space(10.0);
         ui.label(egui::RichText::new("Віртуальна камера").strong());
+        if let Some(msg) = self.install_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.status = msg;
+            self.install_rx = None;
+        }
         if rb_vcam::is_registered() {
             ui.label("встановлена в системі");
+        } else if self.install_rx.is_some() {
+            ui.label("встановлення… (підтверди запит Windows)");
         } else {
             ui.label("не встановлена");
             if ui.button("Встановити (потрібні права адміністратора)").clicked() {
-                self.status = match crate::vcam::install() {
-                    Ok(()) => "Віртуальну камеру встановлено. Перезапусти rbroadcast.".into(),
-                    Err(e) => format!("Встановлення: {e:#}"),
-                };
+                // У фоні: вікно не «зависає», поки відкритий запит UAC.
+                let (tx, rx) = channel();
+                let ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let msg = match crate::vcam::install() {
+                        Ok(()) => "Віртуальну камеру встановлено. Перезапусти rbroadcast.".into(),
+                        Err(e) => format!("Встановлення: {e:#}"),
+                    };
+                    let _ = tx.send(msg);
+                    ctx.request_repaint();
+                });
+                self.install_rx = Some(rx);
             }
         }
         ui.add_space(10.0);
@@ -512,10 +545,12 @@ impl eframe::App for App {
         if self.quitting || ctx.input(|i| i.viewport().close_requested()) {
             let _ = self.cfg.save();
         }
-        self.engine.tick(&self.cfg, self.visible);
+        // Згорнуте на панель задач вікно теж нічого не показує — як і сховане в трей.
+        let shown = self.visible && !ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        self.engine.tick(&self.cfg, shown);
         self.sync_config();
-        // Сховане вікно прокидається рідко (лише для трею й збереження).
-        ctx.request_repaint_after(Duration::from_millis(if self.visible { 16 } else { 500 }));
+        // Невидиме вікно прокидається рідко (лише для трею й збереження).
+        ctx.request_repaint_after(Duration::from_millis(if shown { 16 } else { 500 }));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

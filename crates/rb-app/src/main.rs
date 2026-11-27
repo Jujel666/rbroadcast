@@ -19,6 +19,7 @@ mod config;
 mod engine;
 mod gamemode;
 mod gui;
+mod instance;
 mod vcam;
 
 #[derive(Parser)]
@@ -122,13 +123,28 @@ enum Cmd {
 }
 
 fn main() {
-    // Є консоль батьківського процесу (запуск з терміналу) — пишемо туди; інакше журнал у файл.
+    // Консоль батьківського процесу (запуск з терміналу): туди йдуть --help, помилки аргументів
+    // і вивід CLI-команд.
     let has_console =
         unsafe { windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS) }
             .is_ok()
             || cfg!(debug_assertions);
+    let cli = Cli::parse();
+    let gui_mode = cli.cmd.is_none();
+    // Головне вікно — лише одна копія; повторний запуск показує вже запущену.
+    let instance = if gui_mode {
+        match instance::acquire() {
+            Some(i) => Some(i),
+            None => return,
+        }
+    } else {
+        None
+    };
+
+    // Журнал: CLI-команди — у консоль; головне вікно (і запуск без консолі) — у файл
+    // %APPDATA%\rbroadcast\rbroadcast.log, щоб він не губився незалежно від способу запуску.
     let mut logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
-    if !has_console {
+    if (gui_mode && !cfg!(debug_assertions)) || !has_console {
         let path = config::path().with_file_name("rbroadcast.log");
         let _ = std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
         if let Ok(f) = std::fs::File::create(&path) {
@@ -137,10 +153,8 @@ fn main() {
     }
     logger.init();
 
-    let cli = Cli::parse();
-    let gui_mode = cli.cmd.is_none();
     let result = match cli.cmd {
-        None => gui::run(find_model("rvm_mobilenetv3_fp16.onnx").ok(), cli.minimized),
+        None => gui::run(find_model("rvm_mobilenetv3_fp16.onnx").ok(), cli.minimized, instance),
         Some(cmd) => run(cmd),
     };
     if let Err(e) = result {
@@ -252,7 +266,7 @@ fn run(cmd: Cmd) -> Result<()> {
             drop(vcam);
             drop(fx);
             drop(cap);
-            gui::run(find_model("rvm_mobilenetv3_fp16.onnx").ok(), false)?;
+            gui::run(find_model("rvm_mobilenetv3_fp16.onnx").ok(), false, None)?;
         }
         Cmd::Vcam { action } => match action.as_str() {
             "install" => vcam::install()?,

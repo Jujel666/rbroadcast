@@ -17,7 +17,7 @@ rb-video.workspace = true
 rb-vcam = { path = "../rb-vcam" }
 clap = { version = "4", features = ["derive"] }
 env_logger = "0.11"
-png = "0.17"
+png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 rfd = "0.15"
 serde.workspace = true
@@ -25,7 +25,14 @@ toml = "1"
 tray-icon = "0.27"
 winreg = "0.56"
 nvml-wrapper = "0.13"
-windows = { version = "0.62", features = ["Win32_System_Console"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "accesskit"] }
 
 [build-dependencies]

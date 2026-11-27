@@ -173,14 +173,37 @@ where
         return;
     }
     let _mmcss = MmcssGuard::new();
+    enable_flush_to_zero();
+    // Пауза між спробами росте до 10 с: якщо пристрою немає (VB-Cable не встановлено,
+    // мікрофон відключено), журнал не засмічується щосекунди.
+    let mut backoff = Duration::from_secs(1);
     while running.load(Ordering::Relaxed) {
+        let t0 = std::time::Instant::now();
         match body(running) {
             Ok(()) => break,
             Err(e) => {
-                warn!("{name}: {e:#}. Перезапуск через 1 с");
-                std::thread::sleep(Duration::from_secs(1));
+                if t0.elapsed() > Duration::from_secs(30) {
+                    backoff = Duration::from_secs(1); // працював довго — це новий збій
+                }
+                warn!("{name}: {e:#}. Перезапуск через {} с", backoff.as_secs());
+                let until = std::time::Instant::now() + backoff;
+                while running.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(10));
             }
         }
+    }
+}
+
+/// Денормалізовані числа (хвости фільтрів у тиші) на x86 обробляються в десятки разів
+/// повільніше й дають стрибки навантаження CPU. FTZ/DAZ округлюють їх до нуля — нечутно.
+fn enable_flush_to_zero() {
+    #[cfg(target_arch = "x86_64")]
+    #[allow(deprecated)]
+    unsafe {
+        use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
+        _mm_setcsr(_mm_getcsr() | 0x8040); // FTZ (bit 15) | DAZ (bit 6)
     }
 }
 

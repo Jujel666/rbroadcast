@@ -20,7 +20,6 @@ rb-audio = { path = "crates/rb-audio" }
 rb-video = { path = "crates/rb-video" }
 rb-infer = { path = "crates/rb-infer" }
 anyhow = "1"
-thiserror = "1"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 

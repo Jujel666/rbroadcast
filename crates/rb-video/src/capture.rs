@@ -68,6 +68,9 @@ pub struct CaptureStats {
 pub struct Capture {
     pub frames: Arc<FrameSlot>,
     pub stats: Arc<CaptureStats>,
+    /// Результат ніхто не дивиться: читаємо камеру рідко (~5 fps) і не публікуємо кадри —
+    /// камера лишається відкритою (швидке відновлення), але майже не навантажує CPU.
+    pub paused: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -77,22 +80,23 @@ impl Capture {
         let frames = Arc::new(FrameSlot::default());
         let stats = Arc::new(CaptureStats::default());
         let running = Arc::new(AtomicBool::new(true));
+        let paused = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (frames, stats, running) = (frames.clone(), stats.clone(), running.clone());
+            let (frames, stats, running, paused) = (frames.clone(), stats.clone(), running.clone(), paused.clone());
             std::thread::Builder::new().name("rb-video-capture".into()).spawn(move || {
                 if let Err(e) = mf_init() {
                     log::error!("Media Foundation: {e:#}");
                     return;
                 }
                 while running.load(Ordering::Relaxed) {
-                    if let Err(e) = capture_loop(&cfg, &frames, &stats, &running) {
+                    if let Err(e) = capture_loop(&cfg, &frames, &stats, &running, &paused) {
                         warn!("камера: {e:#}. Перезапуск через 2 с");
                         std::thread::sleep(Duration::from_secs(2));
                     }
                 }
             })?
         };
-        Ok(Self { frames, stats, running, thread: Some(thread) })
+        Ok(Self { frames, stats, paused, running, thread: Some(thread) })
     }
 }
 
@@ -193,7 +197,7 @@ fn open_reader(name: Option<&str>) -> Result<(IMFSourceReader, String)> {
     let needle = name.map(|n| n.to_lowercase());
     for a in &acts {
         let n = activate_name(a)?;
-        if needle.as_ref().map_or(true, |s| n.to_lowercase().contains(s)) {
+        if needle.as_ref().is_none_or(|s| n.to_lowercase().contains(s)) {
             unsafe {
                 let source: IMFMediaSource = a.ActivateObject()?;
                 let mut attrs: Option<IMFAttributes> = None;
@@ -283,6 +287,7 @@ fn capture_loop(
     slot: &FrameSlot,
     stats: &CaptureStats,
     running: &AtomicBool,
+    paused: &AtomicBool,
 ) -> Result<()> {
     let (reader, name) = open_reader(cfg.camera.as_deref())?;
     let modes = list_modes(&reader);
@@ -311,8 +316,20 @@ fn capture_loop(
     let mut seq = 0u64;
     let mut fps_t0 = Instant::now();
     let mut fps_n = 0u32;
+    let mut was_paused = false;
 
     while running.load(Ordering::Relaxed) {
+        let is_paused = paused.load(Ordering::Relaxed);
+        if was_paused && !is_paused {
+            // Відкидаємо кадри, що могли накопичитися за паузу, — одразу свіже зображення.
+            unsafe {
+                let _ = reader.Flush(STREAM);
+            }
+        }
+        was_paused = is_paused;
+        if is_paused {
+            std::thread::sleep(Duration::from_millis(200));
+        }
         let mut flags = 0u32;
         let mut ts = 0i64;
         let mut sample: Option<IMFSample> = None;
@@ -326,6 +343,10 @@ fn capture_loop(
             log::debug!("ReadSample без кадру, flags=0x{flags:X}");
         }
         let Some(sample) = sample else { continue };
+        if is_paused {
+            stats.fps.store(0.0);
+            continue;
+        }
         let captured_at = Instant::now();
 
         let mut data = vec![0u8; frame_bytes];

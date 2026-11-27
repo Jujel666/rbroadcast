@@ -10,8 +10,23 @@ use anyhow::{bail, Context, Result};
 use rb_core::FrameSlot;
 use rb_vcam::shm::{self, Shared};
 
-pub const INSTALL_DIR: &str = r"C:\Program Files\rbroadcast";
-pub const DATA_DIR: &str = r"C:\ProgramData\rbroadcast";
+/// %ProgramFiles%\rbroadcast (64-бітна Program Files, навіть якщо Windows не на диску C:).
+fn install_dir() -> PathBuf {
+    std::env::var_os("ProgramW6432")
+        .or_else(|| std::env::var_os("ProgramFiles"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+        .join("rbroadcast")
+}
+
+/// Команда без чорного вікна консолі (програма — GUI-застосунок).
+fn hidden_cmd(cmd: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut c = std::process::Command::new(cmd);
+    c.creation_flags(CREATE_NO_WINDOW);
+    c
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -137,26 +152,36 @@ pub fn install() -> Result<()> {
     if !src_dll.exists() {
         bail!("не знайдено {}", src_dll.display());
     }
-    if std::fs::create_dir_all(INSTALL_DIR).is_err() || !can_write(Path::new(INSTALL_DIR)) {
+    let inst = install_dir();
+    if std::fs::create_dir_all(&inst).is_err() || !can_write(&inst) {
         return relaunch_elevated("install");
     }
-    let dst = PathBuf::from(INSTALL_DIR).join("rb_vcam.dll");
-    // Якщо стара версія зайнята службою Frame Server — перейменовуємо її, а не перезаписуємо.
-    if dst.exists() && std::fs::remove_file(&dst).is_err() {
-        let old = dst.with_extension(format!("old{}.dll", shm::now_ms()));
-        std::fs::rename(&dst, &old).context("стара DLL зайнята")?;
+    let dst = inst.join("rb_vcam.dll");
+    // Програму встановлено інсталятором — DLL уже на місці, копіювати нічого (інакше стерли б джерело).
+    let same = matches!(
+        (std::fs::canonicalize(&src_dll), std::fs::canonicalize(&dst)),
+        (Ok(a), Ok(b)) if a == b
+    );
+    if !same {
+        // Якщо стара версія зайнята службою Frame Server — перейменовуємо її, а не перезаписуємо.
+        if dst.exists() && std::fs::remove_file(&dst).is_err() {
+            let old = dst.with_extension(format!("old{}.dll", shm::now_ms()));
+            std::fs::rename(&dst, &old).context("стара DLL зайнята")?;
+        }
+        std::fs::copy(&src_dll, &dst).with_context(|| format!("копіювання в {}", dst.display()))?;
     }
-    std::fs::copy(&src_dll, &dst).with_context(|| format!("копіювання в {}", dst.display()))?;
 
-    std::fs::create_dir_all(DATA_DIR)?;
-    let logf = PathBuf::from(DATA_DIR).join("vcam.log");
+    let data = rb_vcam::data_dir();
+    std::fs::create_dir_all(&data)?;
+    let logf = data.join("vcam.log");
     if !logf.exists() {
         std::fs::write(&logf, b"")?;
     }
     // LOCAL SERVICE (S-1-5-19) — обліковий запис служби Frame Server: право писати журнал.
-    run_cmd("icacls", &[DATA_DIR, "/grant", "*S-1-5-19:(OI)(CI)M", "/T", "/Q"])?;
-    run_cmd("icacls", &[INSTALL_DIR, "/grant", "*S-1-5-19:(OI)(CI)RX", "/T", "/Q"])?;
-    run_cmd("regsvr32", &["/s", dst.to_str().unwrap_or_default()])?;
+    let (data_s, inst_s) = (data.to_string_lossy(), inst.to_string_lossy());
+    run_cmd("icacls", &[&data_s, "/grant", "*S-1-5-19:(OI)(CI)M", "/T", "/Q"])?;
+    run_cmd("icacls", &[&inst_s, "/grant", "*S-1-5-19:(OI)(CI)RX", "/T", "/Q"])?;
+    run_cmd("regsvr32", &["/s", &dst.to_string_lossy()])?;
     if !rb_vcam::is_registered() {
         bail!("реєстрація не вдалася");
     }
@@ -165,14 +190,15 @@ pub fn install() -> Result<()> {
 }
 
 pub fn uninstall() -> Result<()> {
-    let dst = PathBuf::from(INSTALL_DIR).join("rb_vcam.dll");
-    if !can_write(Path::new(INSTALL_DIR)) {
+    let inst = install_dir();
+    let dst = inst.join("rb_vcam.dll");
+    if !can_write(&inst) {
         return relaunch_elevated("uninstall");
     }
     if dst.exists() {
-        run_cmd("regsvr32", &["/s", "/u", dst.to_str().unwrap_or_default()])?;
+        run_cmd("regsvr32", &["/s", "/u", &dst.to_string_lossy()])?;
     }
-    println!("Віртуальну камеру видалено з реєстру (файли в {INSTALL_DIR} можна стерти вручну).");
+    println!("Віртуальну камеру видалено з реєстру (файли в {} можна стерти вручну).", inst.display());
     Ok(())
 }
 
@@ -184,26 +210,45 @@ fn can_write(dir: &Path) -> bool {
 }
 
 fn run_cmd(cmd: &str, args: &[&str]) -> Result<()> {
-    let st = std::process::Command::new(cmd).args(args).status().with_context(|| format!("запуск {cmd}"))?;
+    let st = hidden_cmd(cmd).args(args).status().with_context(|| format!("запуск {cmd}"))?;
     if !st.success() {
         bail!("{cmd} {:?} завершився з кодом {:?}", args, st.code());
     }
     Ok(())
 }
 
+/// Перезапускає себе з правами адміністратора (запит UAC) і чекає завершення.
+/// Напряму через ShellExecuteEx "runas" — без PowerShell (не ламається від лапок у шляху).
 fn relaunch_elevated(action: &str) -> Result<()> {
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
     println!("Потрібні права адміністратора — з'явиться запит UAC…");
-    let exe = std::env::current_exe()?;
-    let ps = format!(
-        "$p = Start-Process -FilePath '{}' -ArgumentList 'vcam','{}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
-        exe.display(),
-        action
-    );
-    let st = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &ps])
-        .status()?;
-    if !st.success() {
-        bail!("встановлення з правами адміністратора не вдалося (код {:?})", st.code());
+    let exe = HSTRING::from(std::env::current_exe()?.as_os_str());
+    let params = HSTRING::from(format!("vcam {action}"));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    unsafe {
+        ShellExecuteExW(&mut info).context("запит прав адміністратора скасовано")?;
+        let mut code = 1u32;
+        if !info.hProcess.is_invalid() {
+            WaitForSingleObject(info.hProcess, INFINITE);
+            let _ = GetExitCodeProcess(info.hProcess, &mut code);
+            let _ = CloseHandle(info.hProcess);
+        }
+        if code != 0 {
+            bail!("дія з правами адміністратора не вдалася (код {code})");
+        }
     }
     Ok(())
 }

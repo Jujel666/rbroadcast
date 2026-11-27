@@ -30,7 +30,7 @@ impl Biquad {
     }
 
     /// Замінює коефіцієнти, зберігаючи стан (без клацань при плавній зміні).
-    fn set_from(&mut self, other: &Biquad) {
+    pub fn set_from(&mut self, other: &Biquad) {
         self.b0 = other.b0;
         self.b1 = other.b1;
         self.b2 = other.b2;

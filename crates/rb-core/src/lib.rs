@@ -50,7 +50,12 @@ pub struct FrameSlot {
 
 impl FrameSlot {
     pub fn publish(&self, f: Frame) {
-        *self.inner.lock().unwrap() = Some(std::sync::Arc::new(f));
+        self.publish_arc(std::sync::Arc::new(f));
+    }
+
+    /// Публікує вже спільний кадр без копіювання пікселів.
+    pub fn publish_arc(&self, f: std::sync::Arc<Frame>) {
+        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
         self.generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.cv.notify_all();
     }
@@ -92,7 +97,7 @@ impl FrameSlot {
         let g = self.inner.lock().unwrap();
         let (g, _) = self
             .cv
-            .wait_timeout_while(g, timeout, |f| f.as_ref().map_or(true, |f| f.seq <= after_seq))
+            .wait_timeout_while(g, timeout, |f| f.as_ref().is_none_or(|f| f.seq <= after_seq))
             .unwrap();
         g.clone().filter(|f| f.seq > after_seq)
     }

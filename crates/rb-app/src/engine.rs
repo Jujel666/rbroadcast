@@ -169,10 +169,10 @@ impl Engine {
         self.fx_settings.infer_scale.store(if light { 2 } else { 1 }, Ordering::Relaxed);
         let watched = window_visible || self.vcam.as_ref().is_some_and(|v| v.client_active());
         self.fx_settings.paused.store(!watched, Ordering::Relaxed);
-    }
-
-    pub fn is_paused(&self) -> bool {
-        self.fx_settings.paused.load(Ordering::Relaxed)
+        // Без глядачів і камера не декодує кожен кадр (MJPEG 1080p — найдорожче для CPU).
+        if let Some(cap) = &self.cap {
+            cap.paused.store(!watched, Ordering::Relaxed);
+        }
     }
 
     pub fn is_light(&self, cfg: &Config) -> bool {
