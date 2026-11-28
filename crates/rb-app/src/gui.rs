@@ -658,25 +658,31 @@ impl App {
                     if let Some(cap) = &e.cap {
                         ui.label(egui::RichText::new(cap.stats.mode.lock().unwrap().as_str()).small().weak());
                     }
-                    ui.horizontal_wrapped(|ui| {
+                    // Плашки — фіксованими рядками (не horizontal_wrapped): Frame у wrapped-розкладці
+                    // не переноситься, а вилазить за 340 px і розширює колонку — тоді
+                    // прев'ю праворуч «стрибає» щоразу, як змінюється ширина цифр.
+                    ui.horizontal(|ui| {
                         if let Some(cap) = &e.cap {
                             pill(ui, &format!("камера {:.0} fps", cap.stats.fps.load()), INFO);
                         }
                         if let Some(fx) = &e.fx {
-                            let st = &fx.stats;
-                            pill(ui, &format!("ефект {:.0} fps", st.fps.load()), INFO);
-                            pill(ui, &format!("мережа {:.1} мс", st.infer_ms.load()), INFO);
+                            pill(ui, &format!("ефект {:.0} fps", fx.stats.fps.load()), INFO);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if let Some(fx) = &e.fx {
+                            pill(ui, &format!("мережа {:.1} мс", fx.stats.infer_ms.load()), INFO);
                         }
                         if let (Some(f), true) = (e.program_out.latest(), e.cap.is_some()) {
                             pill(ui, &format!("затримка {:.0} мс", f.captured_at.elapsed().as_secs_f32() * 1000.0), INFO);
                         }
-                        if e.is_paused() {
-                            pill(ui, "пауза — ніхто не дивиться", WARN);
-                        }
-                        if light {
-                            pill(ui, "ігровий режим: полегшено", WARN);
-                        }
                     });
+                    if e.is_paused() {
+                        pill(ui, "пауза — ніхто не дивиться", WARN);
+                    }
+                    if light {
+                        pill(ui, "ігровий режим: полегшено", WARN);
+                    }
                     if let Some(vc) = &e.vcam {
                         let st = vc.state();
                         let col = match st {
