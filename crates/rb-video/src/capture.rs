@@ -86,6 +86,7 @@ impl Capture {
         let thread = {
             let (frames, stats, running, paused) = (frames.clone(), stats.clone(), running.clone(), paused.clone());
             std::thread::Builder::new().name("rb-video-capture".into()).spawn(move || {
+                rb_core::lower_thread_priority();
                 if let Err(e) = mf_init() {
                     log::error!("Media Foundation: {e:#}");
                     return;

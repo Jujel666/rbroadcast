@@ -70,6 +70,8 @@ impl VcamOutput {
             std::thread::Builder::new()
                 .name("rb-vcam-out".into())
                 .spawn(move || {
+                    rb_core::lower_thread_priority();
+                    rb_video::init_thread_pool();
                     if let Err(e) = run(&frames, &state, &client, &running) {
                         log::error!("віртуальна камера: {e:#}");
                         state.store(VcamState::Error as u8, Ordering::Relaxed);

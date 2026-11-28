@@ -171,27 +171,28 @@ impl Matting {
             .map_err(|e| anyhow!("RVM: {e}"))?;
         let t2 = std::time::Instant::now();
 
-        // Маска мережі (w×h) -> f32 0..1.
-        self.pha.resize(plane, 0.0);
+        // Маска мережі (w×h) -> f32 0..1. На повній роздільності пишемо одразу в результат
+        // (без проміжної копії 8 MB).
+        alpha.resize(fw * fh, 0.0);
+        let dst: &mut [f32] = if s == 1 {
+            &mut alpha[..plane]
+        } else {
+            self.pha.resize(plane, 0.0);
+            &mut self.pha
+        };
         if self.fp16 {
             let (_, pha) = out["pha"].try_extract_tensor::<f16>().map_err(|e| anyhow!("{e}"))?;
-            self.pha
-                .par_chunks_mut(4096)
-                .zip(pha[..plane].par_chunks(4096))
-                .for_each(|(d, s)| {
-                    for (d, s) in d.iter_mut().zip(s) {
-                        *d = s.to_f32().clamp(0.0, 1.0);
-                    }
-                });
+            dst.par_chunks_mut(4096).zip(pha[..plane].par_chunks(4096)).for_each(|(d, s)| {
+                for (d, s) in d.iter_mut().zip(s) {
+                    *d = s.to_f32().clamp(0.0, 1.0);
+                }
+            });
         } else {
             let (_, pha) = out["pha"].try_extract_tensor::<f32>().map_err(|e| anyhow!("{e}"))?;
-            self.pha.copy_from_slice(&pha[..plane]);
+            dst.copy_from_slice(&pha[..plane]);
         }
         // Повертаємо до роздільності кадру (білінійно), якщо рахували на зменшеному.
-        alpha.resize(fw * fh, 0.0);
-        if s == 1 {
-            alpha.copy_from_slice(&self.pha);
-        } else {
+        if s != 1 {
             upscale_bilinear(&self.pha, w, h, alpha, fw, fh);
         }
 

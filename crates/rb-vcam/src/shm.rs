@@ -221,6 +221,32 @@ pub fn bgra_to_nv12(src: &[u8], sw: usize, sh: usize, dst: &mut [u8]) {
                 &src[sy * sw * 4..(sy + 1) * sw * 4]
             };
             let (r0, r1) = (row(py * 2), row(py * 2 + 1));
+            if same {
+                // Швидкий шлях без масштабування: пари пікселів фіксованого розміру, без таблиці
+                // стовпців — компілятор векторизує.
+                let (p0, _) = r0.as_chunks::<8>();
+                let (p1, _) = r1.as_chunks::<8>();
+                let (o0, _) = y0.as_chunks_mut::<2>();
+                let (o1, _) = y1.as_chunks_mut::<2>();
+                let (ouv, _) = uv.as_chunks_mut::<2>();
+                let n = (w / 2).min(p0.len()).min(p1.len()).min(o0.len()).min(o1.len()).min(ouv.len());
+                for i in 0..n {
+                    let (a, b) = (p0[i], p1[i]);
+                    let px = |p: &[u8; 8], k: usize| (p[k * 4 + 2] as i32, p[k * 4 + 1] as i32, p[k * 4] as i32);
+                    let (ra, ga, ba) = px(&a, 0);
+                    let (rb, gb, bb) = px(&a, 1);
+                    let (rc, gc, bc) = px(&b, 0);
+                    let (rd, gd, bd) = px(&b, 1);
+                    o0[i] = [luma(ra, ga, ba), luma(rb, gb, bb)];
+                    o1[i] = [luma(rc, gc, bc), luma(rd, gd, bd)];
+                    let (r, g, b) = ((ra + rb + rc + rd) >> 2, (ga + gb + gc + gd) >> 2, (ba + bb + bc + bd) >> 2);
+                    ouv[i] = [
+                        (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8,
+                        (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8,
+                    ];
+                }
+                return;
+            }
             for x in (0..w).step_by(2) {
                 let mut acc = [0i32; 3];
                 for (src_row, out) in [(r0, &mut *y0), (r1, &mut *y1)] {
@@ -243,6 +269,21 @@ pub fn bgra_to_nv12(src: &[u8], sw: usize, sh: usize, dst: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// cargo test -p rb-vcam --release bench_nv12 -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_nv12() {
+        let (w, h) = (WIDTH as usize, HEIGHT as usize);
+        let src: Vec<u8> = (0..w * h * 4).map(|i| (i * 13 % 251) as u8).collect();
+        let mut dst = vec![0u8; FRAME_BYTES];
+        bgra_to_nv12(&src, w, h, &mut dst);
+        let t = std::time::Instant::now();
+        for _ in 0..60 {
+            bgra_to_nv12(&src, w, h, &mut dst);
+        }
+        println!("nv12 1080p: {:.2} мс", t.elapsed().as_secs_f64() * 1000.0 / 60.0);
+    }
 
     #[test]
     fn nv12_conversion_known_colors() {

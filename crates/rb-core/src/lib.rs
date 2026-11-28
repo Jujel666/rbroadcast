@@ -2,6 +2,25 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
+/// Знижує пріоритет поточного потоку (THREAD_PRIORITY_BELOW_NORMAL).
+/// Для важких відеопотоків: коли гра впирається в процесор, планувальник Windows
+/// віддає ядра спершу їй, а обробка камери бере вільний час. Аудіо цього не робить.
+pub fn lower_thread_priority() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(h: isize, priority: i32) -> i32;
+        }
+        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+        // SAFETY: псевдодескриптор поточного потоку, завжди дійсний.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+}
+
 /// f32, який можна безпечно читати/писати з різних потоків без блокувань.
 /// Використовується для параметрів, які UI змінює «на льоту», та для метрів рівня.
 #[derive(Debug, Default)]

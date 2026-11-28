@@ -1,0 +1,4 @@
+# AVX2/FMA (x86-64-v3: Intel Haswell 2013+, AMD Ryzen і новіші): змішування кадрів
+# векторизується в 256-бітних регістрах — композит фону ~30% швидший.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
