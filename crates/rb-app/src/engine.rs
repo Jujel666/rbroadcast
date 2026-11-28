@@ -77,6 +77,10 @@ impl Engine {
         c.output_gain_db.store(a.gain);
         c.compressor_enabled.store(a.compressor, Ordering::Relaxed);
         c.highpass_enabled.store(a.highpass, Ordering::Relaxed);
+        c.presence.store(a.presence);
+        c.air_db.store(a.air);
+        c.deess.store(a.deess);
+        c.leveler_enabled.store(a.leveler, Ordering::Relaxed);
 
         if !a.enabled {
             self.audio = None;
@@ -173,6 +177,10 @@ impl Engine {
         if let Some(cap) = &self.cap {
             cap.paused.store(!watched, Ordering::Relaxed);
         }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.fx_settings.paused.load(Ordering::Relaxed)
     }
 
     pub fn is_light(&self, cfg: &Config) -> bool {

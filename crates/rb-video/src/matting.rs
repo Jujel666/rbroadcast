@@ -17,7 +17,7 @@ use anyhow::{anyhow, Result};
 use half::f16;
 use rayon::prelude::*;
 use rb_core::Frame;
-use rb_infer::ort::session::{HasSelectedOutputs, OutputSelector, RunOptions};
+use rb_infer::ort::session::{HasSelectedOutputs, OutputSelector, RunOptions, SessionInputValue};
 use rb_infer::ort::value::TensorElementType;
 use rb_infer::{Device, DynValue, Session, Tensor};
 
@@ -26,8 +26,8 @@ pub struct Matting {
     fp16: bool,
     states: Option<[DynValue; 4]>,
     size: (u32, u32),
-    src: Vec<f32>,
-    src16: Vec<f16>,
+    src32: Option<Tensor<f32>>,
+    src16: Option<Tensor<f16>>,
     /// Частка роздільності для основної мережі. RVM рекомендує 0.25 для 1080p, 0.4 для 720p.
     pub downsample: f32,
     /// Розбивка часу останнього кадру, мс: [підготовка, мережа, виходи].
@@ -60,8 +60,8 @@ impl Matting {
             fp16,
             states: None,
             size: (0, 0),
-            src: Vec::new(),
-            src16: Vec::new(),
+            src32: None,
+            src16: None,
             downsample: 0.25,
             timings: [0.0; 3],
             scale: 1,
@@ -121,19 +121,26 @@ impl Matting {
         // BGRA u8 -> планарний RGB 0..1 (NCHW) одразу в потрібний тип (f16/f32),
         // з усередненням блоків s×s при зменшенні.
         let plane = w * h;
-        let src: DynValue = if self.fp16 {
-            self.src16.resize(plane * 3, f16::ZERO);
-            to_planar(&frame.data, fw, s, w, &mut self.src16, f16::from_f32);
-            Tensor::from_array(([1usize, 3, h, w], self.src16.clone()))
-                .map_err(|e| anyhow!("{e}"))?
-                .into_dyn()
+        // Вхідний тензор створюється один раз на розмір і заповнюється на місці — без копіювання
+        // 12 MB щокадру. Значення пікселя → f16/f32 береться з таблиці (сума блоку s×s ≤ 255·s²).
+        let shape = [1usize, 3, h, w];
+        if self.fp16 {
+            if self.src16.as_ref().is_none_or(|t| t.shape().iter().map(|&d| d as usize).ne(shape)) {
+                self.src16 = Some(Tensor::from_array((shape, vec![f16::ZERO; plane * 3])).map_err(|e| anyhow!("{e}"))?);
+            }
+            let norm = 1.0 / (255.0 * (s * s) as f32);
+            let lut: Vec<f16> = (0..=255 * s * s).map(|v| f16::from_f32(v as f32 * norm)).collect();
+            let t = self.src16.as_mut().expect("tensor");
+            to_planar(&frame.data, fw, s, w, t.extract_tensor_mut().1, &lut);
         } else {
-            self.src.resize(plane * 3, 0.0);
-            to_planar(&frame.data, fw, s, w, &mut self.src, |v| v);
-            Tensor::from_array(([1usize, 3, h, w], self.src.clone()))
-                .map_err(|e| anyhow!("{e}"))?
-                .into_dyn()
-        };
+            if self.src32.as_ref().is_none_or(|t| t.shape().iter().map(|&d| d as usize).ne(shape)) {
+                self.src32 = Some(Tensor::from_array((shape, vec![0f32; plane * 3])).map_err(|e| anyhow!("{e}"))?);
+            }
+            let norm = 1.0 / (255.0 * (s * s) as f32);
+            let lut: Vec<f32> = (0..=255 * s * s).map(|v| v as f32 * norm).collect();
+            let t = self.src32.as_mut().expect("tensor");
+            to_planar(&frame.data, fw, s, w, t.extract_tensor_mut().1, &lut);
+        }
         let ratio = Tensor::from_array(([1usize], vec![self.downsample]))
             .map_err(|e| anyhow!("{e}"))?;
         let states: [DynValue; 4] = match self.states.take() {
@@ -141,6 +148,11 @@ impl Matting {
             None => [self.zero_state()?, self.zero_state()?, self.zero_state()?, self.zero_state()?],
         };
         let [r1, r2, r3, r4] = states;
+        let src: SessionInputValue = match (&self.src16, &self.src32) {
+            (Some(t), _) if self.fp16 => t.into(),
+            (_, Some(t)) => t.into(),
+            _ => return Err(anyhow!("немає вхідного тензора")),
+        };
 
         let t1 = std::time::Instant::now();
         let mut out = self
@@ -205,12 +217,11 @@ fn to_planar<T: Copy + Send + Sync>(
     s: usize,
     w: usize,
     out: &mut [T],
-    conv: impl Fn(f32) -> T + Sync,
+    lut: &[T],
 ) {
     let plane = out.len() / 3;
     let (r, rest) = out.split_at_mut(plane);
     let (g, b) = rest.split_at_mut(plane);
-    let norm = 1.0 / (255.0 * (s * s) as f32);
     r.par_chunks_mut(w)
         .zip(g.par_chunks_mut(w))
         .zip(b.par_chunks_mut(w))
@@ -219,9 +230,9 @@ fn to_planar<T: Copy + Send + Sync>(
             if s == 1 {
                 let row = &bgra[y * fw * 4..(y * fw + w) * 4];
                 for (x, p) in row.chunks_exact(4).enumerate() {
-                    b[x] = conv(p[0] as f32 * norm);
-                    g[x] = conv(p[1] as f32 * norm);
-                    r[x] = conv(p[2] as f32 * norm);
+                    b[x] = lut[p[0] as usize];
+                    g[x] = lut[p[1] as usize];
+                    r[x] = lut[p[2] as usize];
                 }
                 return;
             }
@@ -236,9 +247,9 @@ fn to_planar<T: Copy + Send + Sync>(
                         acc[2] += p[2] as u32;
                     }
                 }
-                b[x] = conv(acc[0] as f32 * norm);
-                g[x] = conv(acc[1] as f32 * norm);
-                r[x] = conv(acc[2] as f32 * norm);
+                b[x] = lut[acc[0] as usize];
+                g[x] = lut[acc[1] as usize];
+                r[x] = lut[acc[2] as usize];
             }
         });
 }

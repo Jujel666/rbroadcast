@@ -22,7 +22,7 @@ use wasapi::{Direction, SampleType, StreamMode, WaveFormat};
 
 use crate::denoise::Denoiser;
 use crate::devices::find_device;
-use crate::dsp::{Biquad, Limiter};
+use crate::dsp::{Biquad, LookaheadLimiter};
 use crate::voice::VoiceChain;
 
 const SR: usize = 48_000;
@@ -47,6 +47,20 @@ pub struct AudioControls {
     /// Бархатність 0..1: тіло голосу + м'який верх + лампова сатурація.
     pub velvet: AtomicF32,
     pub compressor_enabled: AtomicBool,
+    /// Розбірливість 0..1 (presence 5 кГц + менше «коробки» 400 Гц).
+    pub presence: AtomicF32,
+    /// «Повітря»: полиця від 12 кГц, dB.
+    pub air_db: AtomicF32,
+    /// Де-есер 0..1.
+    pub deess: AtomicF32,
+    /// Вирівнювач гучності мови.
+    pub leveler_enabled: AtomicBool,
+    /// Поточне вирізання сибілянтів, dB (для UI).
+    pub deess_cut_db: AtomicF32,
+    /// Поточне підсилення вирівнювача, dB (для UI).
+    pub leveler_gain_db: AtomicF32,
+    /// Чи звучить мова зараз (для UI).
+    pub speech: AtomicBool,
     /// Поточне вирізання носової смуги, dB (для UI).
     pub nasal_cut_db: AtomicF32,
     // --- метри (тільки читання для UI) ---
@@ -70,8 +84,15 @@ impl Default for AudioControls {
             velvet: AtomicF32::new(0.5),
             nasal: AtomicF32::new(0.6),
             warmth_db: AtomicF32::new(1.5),
-            soft_db: AtomicF32::new(2.5),
+            soft_db: AtomicF32::new(0.5),
             compressor_enabled: AtomicBool::new(true),
+            presence: AtomicF32::new(0.5),
+            air_db: AtomicF32::new(3.0),
+            deess: AtomicF32::new(0.5),
+            leveler_enabled: AtomicBool::new(true),
+            deess_cut_db: AtomicF32::new(0.0),
+            leveler_gain_db: AtomicF32::new(0.0),
+            speech: AtomicBool::new(false),
             nasal_cut_db: AtomicF32::new(0.0),
             input_peak: AtomicF32::new(0.0),
             output_peak: AtomicF32::new(0.0),
@@ -244,7 +265,8 @@ fn capture_loop(
     let hop = denoiser.hop_size();
     let mut hpf = Biquad::highpass(SR as f32, 80.0, std::f32::consts::FRAC_1_SQRT_2);
     let mut voice = VoiceChain::new(SR as f32);
-    let mut limiter = Limiter::new(SR as f32, -1.0, 80.0);
+    // Передбачення 2 мс: піки гасяться плавно, без клацань (+2 мс затримки).
+    let mut limiter = LookaheadLimiter::new(SR as f32, -1.0, 2.0, 80.0);
 
     let mut raw = vec![0u8; buf_frames * 4 * 2];
     let mut acc: Vec<f32> = Vec::with_capacity(hop * 4);
@@ -290,7 +312,7 @@ fn process_frame(
     denoiser: &mut Denoiser,
     hpf: &mut Biquad,
     voice: &mut VoiceChain,
-    limiter: &mut Limiter,
+    limiter: &mut LookaheadLimiter,
     frame: &mut [f32],
 ) -> Result<()> {
     ctl.input_peak.store(peak(frame));
@@ -301,20 +323,27 @@ fn process_frame(
         }
     }
 
-    if ctl.denoise_enabled.load(Ordering::Relaxed) {
+    let lsnr = if ctl.denoise_enabled.load(Ordering::Relaxed) {
         denoiser.set_atten_lim(ctl.atten_lim_db.load());
         denoiser.natural = ctl.natural.load();
         let t = std::time::Instant::now();
         denoiser.process_hop(frame)?;
         ctl.dsp_time_us.store(t.elapsed().as_secs_f32() * 1e6);
         ctl.lsnr_db.store(denoiser.last_lsnr);
-    }
+        Some(denoiser.last_lsnr)
+    } else {
+        None
+    };
 
     voice.update(ctl);
+    let speech = voice.detect_speech(lsnr, rms_db(frame));
+    ctl.speech.store(speech, Ordering::Relaxed);
     for s in frame.iter_mut() {
         *s = voice.process(*s);
     }
     ctl.nasal_cut_db.store(voice.nasal_cut_db());
+    ctl.deess_cut_db.store(voice.deess_cut_db());
+    ctl.leveler_gain_db.store(voice.leveler_gain_db());
 
     let g = db_to_lin(ctl.output_gain_db.load());
     for s in frame.iter_mut() {
@@ -422,6 +451,12 @@ pub fn com_init() -> Result<()> {
     wasapi::initialize_mta()
         .ok()
         .map_err(|e| anyhow::anyhow!("COM init: {e}"))
+}
+
+#[inline]
+fn rms_db(x: &[f32]) -> f32 {
+    let p = x.iter().map(|s| s * s).sum::<f32>() / x.len().max(1) as f32;
+    10.0 * p.max(1e-12).log10()
 }
 
 #[inline]

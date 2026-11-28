@@ -125,7 +125,7 @@ impl EffectsPipeline {
         let running = Arc::new(AtomicBool::new(true));
         // Окремий невеликий пул потоків: не забираємо всі ядра в гри.
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
+            .num_threads(std::env::var("RB_FX_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4))
             .thread_name(|i| format!("rb-fx-{i}"))
             .build()?;
         let thread = {
@@ -287,7 +287,6 @@ fn compose_loop(
 pub struct Compositor {
     small: Vec<f32>,
     tmp: Vec<f32>,
-    alpha_s: Vec<f32>,
     replace_cache: Option<(u64, u32, u32, Vec<u8>)>,
 }
 
@@ -296,12 +295,9 @@ const DOWN: usize = 4;
 impl Compositor {
     pub fn compose(&mut self, f: &Frame, alpha: &[f32], mode: BgMode, s: &EffectSettings) -> Frame {
         let (w, h) = (f.width as usize, f.height as usize);
-        let mut soft = std::mem::take(&mut self.alpha_s);
-        let alpha: &[f32] = if self.soften_alpha(alpha, &mut soft, w, h, s.edge_soften.load()) {
-            &soft
-        } else {
-            alpha
-        };
+        // Пом'якшення краю рахується прямо в рядковому циклі змішування (без трьох окремих
+        // проходів по кадру й проміжних буферів по 8 MB).
+        let soften = s.edge_soften.load().clamp(0.0, 1.0);
         let mut out = vec![0u8; w * h * 4];
 
         match mode {
@@ -323,8 +319,8 @@ impl Compositor {
                     })
                     .collect();
                 out.par_chunks_mut(w * 4).enumerate().for_each_init(
-                    || vec![0f32; sw * 3],
-                    |vrow, (y, row)| {
+                    || (vec![0f32; sw * 3], vec![0f32; w]),
+                    |(vrow, abuf), (y, row)| {
                         // 1) вертикальна інтерполяція двох рядків маленького зображення (дешево: sw*3)
                         let fy = ((y as f32 + 0.5) / DOWN as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
                         let y0 = fy as usize;
@@ -336,7 +332,7 @@ impl Compositor {
                         }
                         // 2) горизонтальна інтерполяція + змішування з переднім планом
                         let src = &f.data[y * w * 4..(y + 1) * w * 4];
-                        let a_row = &alpha[y * w..(y + 1) * w];
+                        let a_row = alpha_row(alpha, w, h, y, soften, abuf);
                         for ((&(i0, i1, tx), &a), (o, s)) in
                             xs.iter().zip(a_row).zip(row.chunks_exact_mut(4).zip(src.chunks_exact(4)))
                         {
@@ -352,61 +348,22 @@ impl Compositor {
             BgMode::Remove => {
                 let [r, g, b] = *s.remove_color.lock().unwrap();
                 let bg = [b as f32, g as f32, r as f32];
-                blend_rows(&mut out, f, alpha, w, |_, _, c| bg[c]);
+                blend_rows(&mut out, f, alpha, w, h, soften, |_, _, c| bg[c]);
             }
             BgMode::Replace => {
                 let img = s.replace_image.lock().unwrap().clone();
                 match img {
                     Some(img) => {
                         let bg = self.fit_replace(&img, w, h);
-                        blend_rows(&mut out, f, alpha, w, |x, y, c| bg[(y * w + x) * 4 + c] as f32);
+                        blend_rows(&mut out, f, alpha, w, h, soften, |x, y, c| bg[(y * w + x) * 4 + c] as f32);
                     }
-                    None => blend_rows(&mut out, f, alpha, w, |_, _, _| 24.0),
+                    None => blend_rows(&mut out, f, alpha, w, h, soften, |_, _, _| 24.0),
                 }
             }
             BgMode::Off => out.copy_from_slice(&f.data),
         }
 
-        self.alpha_s = soft;
         Frame { data: out, ..f.clone_meta() }
-    }
-
-    /// Легке пом'якшення краю: невелике розмиття маски + крива, що прибирає напівпрозорий
-    /// «ореол» навколо силуету, але зберігає волосся.
-    /// Повертає false, якщо пом'якшення вимкнене (тоді `out` не заповнюється).
-    fn soften_alpha(&mut self, alpha: &[f32], out: &mut Vec<f32>, w: usize, h: usize, soften: f32) -> bool {
-        if soften <= 0.01 {
-            return false;
-        }
-        // Розмиття 3x3 по рядках (кеш-дружньо): спершу горизонталь у tmp, потім вертикаль у out.
-        self.tmp.resize(w * h, 0.0);
-        out.resize(w * h, 0.0);
-        self.tmp.par_chunks_mut(w).zip(alpha.par_chunks(w)).for_each(|(d, s)| {
-            d[0] = (s[0] * 2.0 + s[1]) / 3.0;
-            for x in 1..w - 1 {
-                d[x] = (s[x - 1] + s[x] + s[x + 1]) * (1.0 / 3.0);
-            }
-            d[w - 1] = (s[w - 2] + s[w - 1] * 2.0) / 3.0;
-        });
-        let tmp = &self.tmp;
-        out.par_chunks_mut(w).enumerate().for_each(|(y, d)| {
-            let a = &tmp[y.saturating_sub(1) * w..][..w];
-            let b = &tmp[y * w..][..w];
-            let c = &tmp[(y + 1).min(h - 1) * w..][..w];
-            for x in 0..w {
-                d[x] = (a[x] + b[x] + c[x]) * (1.0 / 3.0);
-            }
-        });
-        let k = soften.clamp(0.0, 1.0);
-        out.par_iter_mut().zip(alpha.par_iter()).for_each(|(s, &a)| {
-            let b = a + (*s - a) * k;
-            // smoothstep трохи підтягує майже-0 і майже-1 значення до країв.
-            let lo = 0.04 * k;
-            let hi = 1.0 - 0.04 * k;
-            let t = ((b - lo) / (hi - lo)).clamp(0.0, 1.0);
-            *s = t * t * (3.0 - 2.0 * t);
-        });
-        true
     }
 
     fn downscale(&mut self, f: &Frame, sw: usize, sh: usize) {
@@ -456,21 +413,49 @@ impl Compositor {
     }
 }
 
-fn blend_rows<F>(out: &mut [u8], f: &Frame, alpha: &[f32], w: usize, bg: F)
+/// Рядок маски для змішування. При `soften > 0` — пом'якшений край: розмиття 3×3 (з рядків
+/// y-1, y, y+1) + smoothstep, що прибирає напівпрозорий «ореол» навколо силуету, але зберігає
+/// волосся. Рахується на льоту для одного рядка.
+#[inline]
+fn alpha_row<'a>(alpha: &'a [f32], w: usize, h: usize, y: usize, soften: f32, buf: &'a mut [f32]) -> &'a [f32] {
+    let row = &alpha[y * w..(y + 1) * w];
+    if soften <= 0.01 {
+        return row;
+    }
+    let up = &alpha[y.saturating_sub(1) * w..][..w];
+    let dn = &alpha[(y + 1).min(h - 1) * w..][..w];
+    let (lo, hi) = (0.04 * soften, 1.0 - 0.04 * soften);
+    let inv = 1.0 / (hi - lo);
+    for x in 0..w {
+        let (l, r) = (x.saturating_sub(1), (x + 1).min(w - 1));
+        let sum = up[l] + up[x] + up[r] + row[l] + row[x] + row[r] + dn[l] + dn[x] + dn[r];
+        let b = row[x] + (sum * (1.0 / 9.0) - row[x]) * soften;
+        let t = ((b - lo) * inv).clamp(0.0, 1.0);
+        buf[x] = t * t * (3.0 - 2.0 * t);
+    }
+    buf
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_rows<F>(out: &mut [u8], f: &Frame, alpha: &[f32], w: usize, h: usize, soften: f32, bg: F)
 where
     F: Fn(usize, usize, usize) -> f32 + Sync,
 {
-    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-        let src = &f.data[y * w * 4..(y + 1) * w * 4];
-        for x in 0..w {
-            let a = alpha[y * w + x];
-            for c in 0..3 {
-                let b = bg(x, y, c);
-                row[x * 4 + c] = (b + (src[x * 4 + c] as f32 - b) * a + 0.5) as u8;
+    out.par_chunks_mut(w * 4).enumerate().for_each_init(
+        || vec![0f32; w],
+        |abuf, (y, row)| {
+            let src = &f.data[y * w * 4..(y + 1) * w * 4];
+            let a_row = alpha_row(alpha, w, h, y, soften, abuf);
+            for x in 0..w {
+                let a = a_row[x];
+                for c in 0..3 {
+                    let b = bg(x, y, c);
+                    row[x * 4 + c] = (b + (src[x * 4 + c] as f32 - b) * a + 0.5) as u8;
+                }
+                row[x * 4 + 3] = 255;
             }
-            row[x * 4 + 3] = 255;
-        }
-    });
+        },
+    );
 }
 
 /// Box blur для 3-канального зображення (горизонталь + вертикаль), ковзна сума — O(1) на піксель.

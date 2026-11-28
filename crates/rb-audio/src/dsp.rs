@@ -347,9 +347,135 @@ impl Limiter {
     }
 }
 
+/// Вирівнювач гучності (як «leveler» у студійному ланцюгу): повільно підтягує середній рівень
+/// мови до цілі, щоб тихі й гучні фрази звучали однаково. У паузах (за детектором мови від
+/// шумодава) підсилення заморожується — залишковий шум не «випливає».
+#[derive(Clone, Debug)]
+pub struct Leveler {
+    target_db: f32,
+    max_boost_db: f32,
+    max_cut_db: f32,
+    env: f32,
+    env_coef: f32,
+    gain_db: f32,
+    gain_coef: f32,
+    pub speech: bool,
+}
+
+impl Leveler {
+    pub fn new(sr: f32, target_db: f32, max_boost_db: f32, max_cut_db: f32) -> Self {
+        Self {
+            target_db,
+            max_boost_db,
+            max_cut_db,
+            env: 0.0,
+            env_coef: smooth_coef(sr, 300.0),
+            gain_db: 0.0,
+            gain_coef: smooth_coef(sr, 1500.0),
+            speech: false,
+        }
+    }
+
+    pub fn gain_db(&self) -> f32 {
+        self.gain_db
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        if self.speech {
+            self.env = self.env_coef * self.env + (1.0 - self.env_coef) * x * x;
+            let lvl = 10.0 * self.env.max(1e-12).log10();
+            if lvl > -50.0 {
+                let want = (self.target_db - lvl).clamp(-self.max_cut_db, self.max_boost_db);
+                self.gain_db = want + (self.gain_db - want) * self.gain_coef;
+            }
+        }
+        x * db_to_lin(self.gain_db)
+    }
+}
+
+/// Лімітер з передбаченням (lookahead): бачить пік заздалегідь і плавно опускає гучність
+/// до нього — без клацань і спотворень, які дає миттєвий лімітер. Затримка = `lookahead`.
+#[derive(Clone, Debug)]
+pub struct LookaheadLimiter {
+    ceiling: f32,
+    delay: Vec<f32>,
+    /// Потрібне підсилення для кожного семпла у вікні передбачення.
+    need: Vec<f32>,
+    pos: usize,
+    gain: f32,
+    attack: f32,
+    release: f32,
+}
+
+impl LookaheadLimiter {
+    pub fn new(sr: f32, ceiling_db: f32, lookahead_ms: f32, release_ms: f32) -> Self {
+        let n = ((lookahead_ms * 0.001 * sr) as usize).max(1);
+        Self {
+            ceiling: db_to_lin(ceiling_db),
+            delay: vec![0.0; n],
+            need: vec![1.0; n],
+            pos: 0,
+            gain: 1.0,
+            // Атака вкладається у вікно передбачення: до появи піка підсилення вже знижене.
+            attack: smooth_coef(sr, lookahead_ms / 4.0),
+            release: smooth_coef(sr, release_ms),
+        }
+    }
+
+    pub fn latency(&self) -> usize {
+        self.delay.len()
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let a = x.abs();
+        let req = if a > self.ceiling { self.ceiling / a } else { 1.0 };
+        let out = self.delay[self.pos];
+        self.delay[self.pos] = x;
+        self.need[self.pos] = req;
+        self.pos = (self.pos + 1) % self.delay.len();
+        // Мінімум потрібного підсилення у вікні (вікно коротке — 96 семплів, цикл дешевий).
+        let target = self.need.iter().copied().fold(1.0f32, f32::min);
+        let k = if target < self.gain { self.attack } else { self.release };
+        self.gain = target + (self.gain - target) * k;
+        // Страховка від перевищення через згладжування атаки.
+        (out * self.gain).clamp(-self.ceiling, self.ceiling)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookahead_limiter_holds_ceiling() {
+        let mut l = LookaheadLimiter::new(48_000.0, -1.0, 2.0, 80.0);
+        let ceil = db_to_lin(-1.0);
+        let mut max_out = 0f32;
+        for i in 0..48_000 {
+            let x = if i > 10_000 && i < 10_200 { 3.0 } else { 0.1 } * (i as f32 * 0.05).sin();
+            max_out = max_out.max(l.process(x).abs());
+        }
+        assert!(max_out <= ceil + 1e-6, "{max_out}");
+        // Тихий сигнал проходить без змін (після відпускання).
+        let y = (0..2000).map(|i| l.process(0.1 * (i as f32 * 0.05).sin()).abs()).fold(0f32, f32::max);
+        assert!((y - 0.1).abs() < 0.01, "{y}");
+    }
+
+    #[test]
+    fn leveler_raises_quiet_speech_and_freezes_in_pauses() {
+        let mut lv = Leveler::new(48_000.0, -20.0, 9.0, 6.0);
+        lv.speech = true;
+        for _ in 0..3 {
+            let _ = rms_after(300.0, 0.03, |x| lv.process(x)); // ~ -33 dB RMS
+        }
+        let g = lv.gain_db();
+        assert!(g > 5.0, "boost {g}");
+        lv.speech = false;
+        let _ = rms_after(300.0, 0.001, |x| lv.process(x));
+        assert!((lv.gain_db() - g).abs() < 0.01);
+    }
 
     fn rms_after<F: FnMut(f32) -> f32>(freq: f32, amp: f32, mut f: F) -> f32 {
         let sr = 48_000.0;

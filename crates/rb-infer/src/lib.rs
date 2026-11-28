@@ -44,6 +44,12 @@ pub fn load_session(path: &Path, device: Device) -> Result<Session> {
     let mut b = Session::builder(env)
         .map_err(|e| anyhow!("{e}"))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| anyhow!("{e}"))?
+        // Потоки ONNX Runtime за замовчуванням «крутяться» в очікуванні роботи між кадрами —
+        // це десятки відсотків CPU даремно (і менше FPS у грі). Вимикаємо: вони засинають.
+        .with_intra_op_spinning(false)
+        .map_err(|e| anyhow!("{e}"))?
+        .with_inter_op_spinning(false)
         .map_err(|e| anyhow!("{e}"))?;
     if device == Device::Gpu {
         // DirectML не підтримує memory pattern і паралельне виконання графа.
@@ -51,6 +57,9 @@ pub fn load_session(path: &Path, device: Device) -> Result<Session> {
             .with_memory_pattern(false)
             .map_err(|e| anyhow!("{e}"))?
             .with_parallel_execution(false)
+            .map_err(|e| anyhow!("{e}"))?
+            // На GPU рахує відеокарта; CPU-потоків ORT вистачить двох (дрібні операції й копії).
+            .with_intra_threads(2)
             .map_err(|e| anyhow!("{e}"))?
             // Фіксуємо відомі розміри: DirectML краще оптимізує статичні форми.
             .with_dimension_override("batch_size", 1)

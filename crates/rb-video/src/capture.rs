@@ -359,10 +359,8 @@ fn capture_loop(
             std::ptr::copy_nonoverlapping(ptr, data.as_mut_ptr(), n);
             buf.Unlock()?;
         }
-        // RGB32 = BGRX: альфа не визначена, робимо непрозорою.
-        for px in data.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
+        // RGB32 = BGRX: альфа не визначена, але її ніхто не читає (композитор пише 255 сам,
+        // прев'ю і NV12 беруть лише RGB) — окремий прохід по 2 млн пікселів не потрібен.
 
         seq += 1;
         slot.publish(Frame { width: w, height: h, data, timestamp_hns: ts, captured_at, seq });

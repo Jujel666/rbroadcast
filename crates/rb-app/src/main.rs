@@ -20,6 +20,7 @@ mod engine;
 mod gamemode;
 mod gui;
 mod instance;
+mod perf;
 mod vcam;
 
 #[derive(Parser)]
@@ -105,7 +106,7 @@ enum Cmd {
         #[arg(long, default_value_t = 1.5, allow_hyphen_values = true)]
         warmth: f32,
         /// М'якість, dB (зрізання верху від ~6 кГц)
-        #[arg(long, default_value_t = 2.5, allow_hyphen_values = true)]
+        #[arg(long, default_value_t = 0.5, allow_hyphen_values = true)]
         soft: f32,
         /// Вимкнути компресор
         #[arg(long)]
@@ -152,6 +153,7 @@ fn main() {
         }
     }
     logger.init();
+    opt_out_power_throttling();
 
     let result = match cli.cmd {
         None => gui::run(find_model("rvm_mobilenetv3_fp16.onnx").ok(), cli.minimized, instance),
@@ -280,11 +282,11 @@ fn run(cmd: Cmd) -> Result<()> {
         Cmd::Devices => {
             let _ = wasapi_init();
             println!("Входи:");
-            for d in devices::list_devices(Direction::Capture)? {
+            for d in devices::list_devices_with_format(Direction::Capture)? {
                 println!("  {d}");
             }
             println!("Виходи:");
-            for d in devices::list_devices(Direction::Render)? {
+            for d in devices::list_devices_with_format(Direction::Render)? {
                 println!("  {d}");
             }
         }
@@ -385,6 +387,7 @@ fn save_png(path: &std::path::Path, f: &rb_core::Frame) -> Result<()> {
     let mut rgba = f.data.clone();
     for px in rgba.chunks_exact_mut(4) {
         px.swap(0, 2); // BGRA -> RGBA
+        px[3] = 255; // у кадрі камери альфа не визначена
     }
     let file = std::io::BufWriter::new(std::fs::File::create(path)?);
     let mut enc = png::Encoder::new(file, f.width, f.height);
@@ -392,6 +395,33 @@ fn save_png(path: &std::path::Path, f: &rb_core::Frame) -> Result<()> {
     enc.set_depth(png::BitDepth::Eight);
     enc.write_header()?.write_image_data(&rgba)?;
     Ok(())
+}
+
+/// Windows 11 вмикає для фонових програм (вікно сховане в трей) «режим ефективності» EcoQoS:
+/// знижує частоту ядер і загрублює таймери. Для живого звуку це недобори й клацання,
+/// тож просимо систему не пригальмовувати нас (обробка й так легка).
+fn opt_out_power_throttling() {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE,
+    };
+    let st = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0, // 0 = вимкнено
+    };
+    let r = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &st as *const _ as *const _,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+    if let Err(e) = r {
+        log::debug!("EcoQoS: {e}");
+    }
 }
 
 fn wasapi_init() -> Result<()> {

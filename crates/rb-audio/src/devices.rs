@@ -13,6 +13,28 @@ pub fn list_devices(dir: Direction) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Формат, у якому Windows працює з пристроєм (Параметри звуку → Формат за замовчуванням).
+/// Спільний режим WASAPI завжди проходить через нього, тож 44.1/16 кГц тут = обрізаний верх голосу.
+pub fn device_format(d: &Device) -> Result<(u32, u16, u16)> {
+    let f = d.get_iaudioclient()?.get_mixformat()?;
+    Ok((f.get_samplespersec(), f.get_validbitspersample(), f.get_nchannels()))
+}
+
+pub fn list_devices_with_format(dir: Direction) -> Result<Vec<String>> {
+    let en = DeviceEnumerator::new()?;
+    let col = en.get_device_collection(dir)?;
+    let mut out = Vec::new();
+    for i in 0..col.get_nbr_devices()? {
+        let d = col.get_device_at_index(i)?;
+        let name = d.get_friendlyname()?;
+        out.push(match device_format(&d) {
+            Ok((sr, bits, ch)) => format!("{name}  [{sr} Гц, {bits} біт, {ch} кан.]"),
+            Err(_) => name,
+        });
+    }
+    Ok(out)
+}
+
 /// `name = None` → пристрій за замовчуванням. Інакше — перший, чия назва містить рядок
 /// (без урахування регістру).
 /// Віртуальні кабелі, які не можна брати як мікрофон (інакше програма слухатиме власний вихід).

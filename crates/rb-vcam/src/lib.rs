@@ -8,6 +8,8 @@
 //! Програма під час роботи викликає `MFCreateVirtualCamera` — і камера з'являється в системі.
 
 #![allow(non_snake_case)]
+// LNK4104 «export should be PRIVATE» для Dll*-функцій — нешкідливе попередження лінкера.
+#![allow(linker_messages)]
 
 pub mod shm;
 

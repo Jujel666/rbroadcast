@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct Config {
+    /// Версія формату конфігу — для одноразового оновлення старих значень.
+    pub version: u32,
     pub audio: AudioCfg,
     pub video: VideoCfg,
     pub general: GeneralCfg,
@@ -31,6 +33,14 @@ pub struct AudioCfg {
     pub gain: f32,
     pub compressor: bool,
     pub highpass: bool,
+    /// Розбірливість 0..1.
+    pub presence: f32,
+    /// «Повітря», dB.
+    pub air: f32,
+    /// Де-есер 0..1.
+    pub deess: f32,
+    /// Вирівнювач гучності.
+    pub leveler: bool,
 }
 
 impl Default for AudioCfg {
@@ -45,10 +55,14 @@ impl Default for AudioCfg {
             velvet: 0.5,
             nasal: 0.6,
             warmth: 1.5,
-            soft: 2.5,
+            soft: 0.5,
             gain: 0.0,
             compressor: true,
             highpass: true,
+            presence: 0.5,
+            air: 3.0,
+            deess: 0.5,
+            leveler: true,
         }
     }
 }
@@ -118,13 +132,17 @@ pub struct GeneralCfg {
     pub game_mode: GameMode,
     /// Закриття вікна ховає програму в трей (а не завершує її).
     pub close_to_tray: bool,
+    /// Згортання вікна (кнопка «_») теж ховає програму в трей.
+    pub minimize_to_tray: bool,
 }
 
 impl Default for GeneralCfg {
     fn default() -> Self {
-        Self { game_mode: GameMode::Auto, close_to_tray: true }
+        Self { game_mode: GameMode::Auto, close_to_tray: true, minimize_to_tray: true }
     }
 }
+
+pub const CONFIG_VERSION: u32 = 2;
 
 pub fn path() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
@@ -133,13 +151,24 @@ pub fn path() -> PathBuf {
 
 impl Config {
     pub fn load() -> Self {
-        match std::fs::read_to_string(path()) {
+        let mut c: Self = match std::fs::read_to_string(path()) {
             Ok(s) => toml::from_str(&s).unwrap_or_else(|e| {
                 log::warn!("config.toml пошкоджений ({e}), використовую стандартні налаштування");
                 Self::default()
             }),
             Err(_) => Self::default(),
+        };
+        c.migrate();
+        c
+    }
+
+    /// v2: студійний ланцюг — верх відкривається «повітрям», тож старе зрізання верху 2.5 dB
+    /// (тодішнє значення за замовчуванням) зменшуємо до нового стандарту.
+    fn migrate(&mut self) {
+        if self.version < 2 && (self.audio.soft - 2.5).abs() < 0.01 {
+            self.audio.soft = AudioCfg::default().soft;
         }
+        self.version = CONFIG_VERSION;
     }
 
     pub fn save(&self) -> Result<()> {
@@ -165,6 +194,10 @@ mod tests {
         let s = toml::to_string_pretty(&c).unwrap();
         assert_eq!(toml::from_str::<Config>(&s).unwrap(), c);
         // Частковий конфіг: решта — за замовчуванням.
+        // Старий конфіг (v1) зі старим зрізанням верху оновлюється один раз.
+        let mut old: Config = toml::from_str("[audio]\nsoft = 2.5\n").unwrap();
+        old.migrate();
+        assert_eq!((old.audio.soft, old.version), (0.5, CONFIG_VERSION));
         let p: Config = toml::from_str("[audio]\nstrength = 70.0\n").unwrap();
         assert_eq!(p.audio.strength, 70.0);
         assert_eq!(p.video, VideoCfg::default());
