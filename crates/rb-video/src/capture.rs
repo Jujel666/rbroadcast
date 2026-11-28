@@ -50,11 +50,13 @@ pub struct CaptureConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// Не відкривати камеру, доки не з'явиться глядач (запуск схованим у треї).
+    pub start_paused: bool,
 }
 
 impl Default for CaptureConfig {
     fn default() -> Self {
-        Self { camera: None, width: 1920, height: 1080, fps: 30 }
+        Self { camera: None, width: 1920, height: 1080, fps: 30, start_paused: false }
     }
 }
 
@@ -68,8 +70,8 @@ pub struct CaptureStats {
 pub struct Capture {
     pub frames: Arc<FrameSlot>,
     pub stats: Arc<CaptureStats>,
-    /// Результат ніхто не дивиться: читаємо камеру рідко (~5 fps) і не публікуємо кадри —
-    /// камера лишається відкритою (швидке відновлення), але майже не навантажує CPU.
+    /// Результат ніхто не дивиться: веб-камера закривається повністю (світлодіод гасне)
+    /// і відкривається знову, коли з'являється глядач.
     pub paused: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -80,7 +82,7 @@ impl Capture {
         let frames = Arc::new(FrameSlot::default());
         let stats = Arc::new(CaptureStats::default());
         let running = Arc::new(AtomicBool::new(true));
-        let paused = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(cfg.start_paused));
         let thread = {
             let (frames, stats, running, paused) = (frames.clone(), stats.clone(), running.clone(), paused.clone());
             std::thread::Builder::new().name("rb-video-capture".into()).spawn(move || {
@@ -89,6 +91,12 @@ impl Capture {
                     return;
                 }
                 while running.load(Ordering::Relaxed) {
+                    if paused.load(Ordering::Relaxed) {
+                        // Камера закрита, поки немає глядачів (вікно сховане, віртуальну камеру
+                        // ніхто не відкрив). Перевіряємо часто, щоб старт був швидким.
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
                     if let Err(e) = capture_loop(&cfg, &frames, &stats, &running, &paused) {
                         warn!("камера: {e:#}. Перезапуск через 2 с");
                         std::thread::sleep(Duration::from_secs(2));
@@ -316,19 +324,13 @@ fn capture_loop(
     let mut seq = 0u64;
     let mut fps_t0 = Instant::now();
     let mut fps_n = 0u32;
-    let mut was_paused = false;
-
     while running.load(Ordering::Relaxed) {
-        let is_paused = paused.load(Ordering::Relaxed);
-        if was_paused && !is_paused {
-            // Відкидаємо кадри, що могли накопичитися за паузу, — одразу свіже зображення.
-            unsafe {
-                let _ = reader.Flush(STREAM);
-            }
-        }
-        was_paused = is_paused;
-        if is_paused {
-            std::thread::sleep(Duration::from_millis(200));
+        if paused.load(Ordering::Relaxed) {
+            // Ніхто не дивиться — закриваємо камеру повністю (reader завершує джерело,
+            // пристрій звільняється і світлодіод гасне). Відкриємо знову, щойно з'явиться глядач.
+            info!("Камера: пауза — пристрій звільнено");
+            stats.fps.store(0.0);
+            return Ok(());
         }
         let mut flags = 0u32;
         let mut ts = 0i64;
@@ -343,10 +345,6 @@ fn capture_loop(
             log::debug!("ReadSample без кадру, flags=0x{flags:X}");
         }
         let Some(sample) = sample else { continue };
-        if is_paused {
-            stats.fps.store(0.0);
-            continue;
-        }
         let captured_at = Instant::now();
 
         let mut data = vec![0u8; frame_bytes];

@@ -132,7 +132,8 @@ impl Engine {
             if self.cap.is_none() || self.video_key.as_ref() != Some(&key) {
                 self.fx = None;
                 self.cap = None;
-                match Capture::start(CaptureConfig { camera: key.clone(), ..Default::default() }) {
+                let start_paused = self.fx_settings.paused.load(Ordering::Relaxed);
+                match Capture::start(CaptureConfig { camera: key.clone(), start_paused, ..Default::default() }) {
                     Ok(cap) => {
                         match self.model.clone() {
                             Some(m) => match EffectsPipeline::start_with_output(

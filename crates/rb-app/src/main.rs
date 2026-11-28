@@ -211,7 +211,7 @@ fn run(cmd: Cmd) -> Result<()> {
                 }
                 return Ok(());
             }
-            let cap = rb_video::Capture::start(rb_video::CaptureConfig { camera, width, height, fps })?;
+            let cap = rb_video::Capture::start(rb_video::CaptureConfig { camera, width, height, fps, start_paused: false })?;
 
             let settings = Arc::new(rb_video::EffectSettings::default());
             settings.set_mode(parse_mode(&effect)?);

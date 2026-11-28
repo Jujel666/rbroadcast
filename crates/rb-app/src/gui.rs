@@ -323,6 +323,8 @@ impl App {
         instance: Option<crate::instance::Instance>,
     ) -> Result<Self> {
         let mut engine = Engine::new(model);
+        // Спершу визначаємо, чи є глядач (запуск у треї — ні), щоб камера навіть не вмикалась.
+        engine.tick(&cfg, !minimized);
         engine.apply(&cfg);
         let tray = match build_tray(&cfg) {
             Ok(t) => Some(t),
@@ -825,7 +827,7 @@ impl eframe::App for App {
         self.sync_config();
         // Невидиме вікно прокидається рідко (лише для трею й збереження).
         // 30 кадрів/с вистачає: камера дає 30 fps, метри плавні — удвічі менше роботи GPU, ніж 60.
-        ctx.request_repaint_after(Duration::from_millis(if shown { 33 } else { 500 }));
+        ctx.request_repaint_after(Duration::from_millis(if shown { 33 } else { 250 }));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

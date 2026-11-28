@@ -121,7 +121,7 @@ fn run(frames: &FrameSlot, state: &AtomicU8, client: &AtomicBool, running: &Atom
     let mut gen = 0;
 
     while running.load(Ordering::Relaxed) {
-        if shared.is_none() && last_try.elapsed() > Duration::from_millis(500) {
+        if shared.is_none() && last_try.elapsed() > Duration::from_millis(200) {
             // Пам'ять створює DLL, коли якась програма відкриває камеру.
             last_try = Instant::now();
             shared = Shared::open().ok();
