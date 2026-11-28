@@ -346,7 +346,21 @@ fn capture_loop(
             log::debug!("ReadSample без кадру, flags=0x{flags:X}");
         }
         let Some(sample) = sample else { continue };
-        let captured_at = Instant::now();
+        // Позначка часу камери — у шкалі QPC (момент зйомки). Різниця з «зараз» — власна
+        // затримка камери (експозиція, USB, декодування MJPEG); без неї синхронізація звуку
+        // недооцінювала б відставання відео. Неправдоподібні значення ігноруємо.
+        let cam_age = rb_core::qpc_100ns() - ts;
+        let captured_at = if (0..4_000_000).contains(&cam_age) {
+            if seq == 0 {
+                info!("Камера: власна затримка {:.0} мс", cam_age as f32 / 10_000.0);
+            }
+            Instant::now().checked_sub(Duration::from_nanos(cam_age as u64 * 100)).unwrap_or_else(Instant::now)
+        } else {
+            if seq == 0 {
+                info!("Камера: позначки часу не в шкалі QPC ({ts}), затримку камери не враховано");
+            }
+            Instant::now()
+        };
 
         let mut data = vec![0u8; frame_bytes];
         unsafe {

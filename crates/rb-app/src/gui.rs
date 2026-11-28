@@ -735,6 +735,33 @@ impl App {
                 ui.radio_value(g, GameMode::On, "Завжди легкий (менше навантаження на GPU)");
                 ui.radio_value(g, GameMode::Off, "Завжди повна якість");
             });
+            card(ui, "Синхронізація звуку з відео", |ui| {
+                let ac = &self.engine.audio_ctl;
+                ui.checkbox(&mut self.cfg.general.av_sync, "Авто — затримувати звук під відео віртуальної камери");
+                ui.add(
+                    egui::Slider::new(&mut self.cfg.general.av_offset_ms, -200.0..=300.0)
+                        .step_by(5.0)
+                        .suffix(" мс")
+                        .text("поправка"),
+                );
+                ui.label(
+                    egui::RichText::new("Додатна поправка — звук пізніше. Підбери, якщо в трансляції губи все ще не збігаються.")
+                        .small()
+                        .weak(),
+                );
+                let v = ac.video_latency_ms.load();
+                let text = if v > 0.0 {
+                    format!(
+                        "відео {:.0} мс · звук {:.0} мс · додано до звуку {:.0} мс",
+                        v,
+                        ac.audio_latency_ms.load(),
+                        ac.sync_delay_ms.load()
+                    )
+                } else {
+                    format!("камеру ніхто не дивиться · звук {:.0} мс", ac.audio_latency_ms.load())
+                };
+                ui.label(egui::RichText::new(text).small());
+            });
 
             let ui = &mut cols[1];
             let p = &self.proc;

@@ -3,8 +3,14 @@
 //! ```text
 //! [мікрофон] -WASAPI-> потік capture: HPF -> DeepFilterNet -> gain -> limiter -> [rtrb]
 //!                                                                                 |
-//! [CABLE Input] <-WASAPI- потік render (компенсація дрейфу годинників) <----------+
+//! [CABLE Input] <-WASAPI- потік render (дрейф + синхронізація з відео) <---------+
 //! ```
+//!
+//! Синхронізація з відео: віртуальна камера повідомляє, наскільки кадр відстає від моменту
+//! зйомки (`video_latency_ms`). Потік render рахує затримку звуку тим самим годинником QPC
+//! (позначки WASAPI + DFN + буфери) і плавно тримає заповнення кільця таким, щоб звук
+//! відставав на стільки ж. Корекція — викиданням/повтором поодиноких семплів: у паузах
+//! швидко, під час мови дуже повільно (нечутно).
 //!
 //! Обробка йде прямо в потоці захоплення: DeepFilterNet3 витрачає ~1-2 мс CPU на кадр 10 мс,
 //! а зайвий потік лише додав би затримку. Обидва потоки зареєстровані в MMCSS «Pro Audio».
@@ -71,6 +77,22 @@ pub struct AudioControls {
     pub dsp_time_us: AtomicF32,
     pub underruns: AtomicU64,
     pub drift_corrections: AtomicU64,
+    // --- синхронізація з відео ---
+    /// Автоматично затримувати звук під відео віртуальної камери.
+    pub av_sync_auto: AtomicBool,
+    /// Ручна поправка, мс (додатне = звук пізніше).
+    pub av_offset_ms: AtomicF32,
+    /// Затримка відео від зйомки до віртуальної камери, мс (0 = камеру ніхто не дивиться).
+    /// Пише віртуальна камера.
+    pub video_latency_ms: Arc<AtomicF32>,
+    /// Оцінка повної затримки звуку від мікрофона до CABLE, мс (для UI).
+    pub audio_latency_ms: AtomicF32,
+    /// Скільки затримки додано до звуку заради синхронізації, мс (для UI).
+    pub sync_delay_ms: AtomicF32,
+    /// Вік звуку на виході з обробки (від моменту запису мікрофоном), мс.
+    capture_age_ms: AtomicF32,
+    /// Алгоритмічна затримка обробки (DeepFilterNet + лімітер), мс.
+    algo_delay_ms: AtomicF32,
 }
 
 impl Default for AudioControls {
@@ -100,6 +122,13 @@ impl Default for AudioControls {
             dsp_time_us: AtomicF32::new(0.0),
             underruns: AtomicU64::new(0),
             drift_corrections: AtomicU64::new(0),
+            av_sync_auto: AtomicBool::new(true),
+            av_offset_ms: AtomicF32::new(0.0),
+            video_latency_ms: Arc::new(AtomicF32::new(0.0)),
+            audio_latency_ms: AtomicF32::new(0.0),
+            sync_delay_ms: AtomicF32::new(0.0),
+            capture_age_ms: AtomicF32::new(0.0),
+            algo_delay_ms: AtomicF32::new(0.0),
         }
     }
 }
@@ -271,6 +300,10 @@ fn capture_loop(
     let mut raw = vec![0u8; buf_frames * 4 * 2];
     let mut acc: Vec<f32> = Vec::with_capacity(hop * 4);
     let mut frame = vec![0f32; hop];
+    // QPC-час (100 нс) останнього семпла в `acc`; 0 — пристрій не дає позначок.
+    let mut acc_end_qpc = 0f64;
+    let mut age_ema: Option<f32> = None;
+    const SAMPLE_HNS: f64 = 10_000_000.0 / SR as f64;
 
     client.start_stream()?;
     while running.load(Ordering::Relaxed) {
@@ -286,13 +319,18 @@ fn capture_loop(
             if raw.len() < need {
                 raw.resize(need, 0);
             }
-            let (got, _info) = cap.read_from_device(&mut raw[..need])?;
+            let (got, info) = cap.read_from_device(&mut raw[..need])?;
+            if info.timestamp > 0 && got > 0 {
+                acc_end_qpc = info.timestamp as f64 + (got - 1) as f64 * SAMPLE_HNS;
+            }
             for s in raw[..got as usize * 4].chunks_exact(4) {
                 acc.push(f32::from_le_bytes([s[0], s[1], s[2], s[3]]));
             }
         }
 
         while acc.len() >= hop {
+            // Час запису останнього семпла цього кадру.
+            let hop_end = acc_end_qpc - (acc.len() - hop) as f64 * SAMPLE_HNS;
             frame.copy_from_slice(&acc[..hop]);
             acc.drain(..hop);
             process_frame(ctl, &mut denoiser, &mut hpf, &mut voice, &mut limiter, &mut frame)?;
@@ -300,6 +338,22 @@ fn capture_loop(
                 let chunk = prod.write_chunk_uninit(hop)?;
                 chunk.fill_from_iter(frame.iter().copied());
             }
+            if acc_end_qpc > 0.0 {
+                let age = ((rb_core::qpc_100ns() as f64 - hop_end) / 10_000.0) as f32;
+                if (0.0..500.0).contains(&age) {
+                    let e = age_ema.map_or(age, |e| e + (age - e) * 0.05);
+                    age_ema = Some(e);
+                    ctl.capture_age_ms.store(e);
+                }
+            } else {
+                ctl.capture_age_ms.store(10.0); // типовий буфер захоплення
+            }
+            let dfn = if ctl.denoise_enabled.load(Ordering::Relaxed) {
+                denoiser.delay_samples() as f32 * 1000.0 / SR as f32
+            } else {
+                0.0
+            };
+            ctl.algo_delay_ms.store(dfn + 2.0); // + передбачення лімітера
         }
     }
     client.stop_stream()?;
@@ -378,13 +432,15 @@ fn render_loop(
     let event = client.set_get_eventhandle()?;
     let rc = client.get_audiorenderclient()?;
 
-    let target = (cfg.target_latency_ms * 0.001 * SR as f32) as usize;
-    let high = target * 2 + 480;
+    let base_ms = cfg.target_latency_ms;
+    let mut target_ms = base_ms; // поточна (згладжена) ціль заповнення кільця
+    let mut fill_ema: Option<f32> = None;
+    let mut correcting = false;
+    let mut step = 0usize;
+    let mut last = 0f32;
     let mut primed = false;
     let mut out: Vec<u8> = Vec::new();
-    // Лічильник для плавної корекції дрейфу: 1 семпл на кожні DRIFT_STEP семплів.
-    const DRIFT_STEP: usize = 480;
-    let mut since_fix = 0usize;
+    let ms_to_samples = SR as f32 / 1000.0;
 
     // Старі дані в кільці після перезапуску потоку нам не потрібні.
     let stale = cons.slots();
@@ -404,42 +460,90 @@ fn render_loop(
         out.clear();
         out.reserve(n * CH * 4);
 
+        // --- ціль заповнення кільця ---
+        let fill = cons.slots() as f32;
+        let fe = fill_ema.map_or(fill, |e| e + (fill - e) * 0.1);
+        let padding_ms = client.get_current_padding().unwrap_or(0) as f32 / ms_to_samples;
+        // Затримка звуку без кільця: мікрофон→обробка, алгоритми, буфер виходу.
+        let fixed_ms = ctl.capture_age_ms.load() + ctl.algo_delay_ms.load() + padding_ms;
+        let video_ms = ctl.video_latency_ms.load();
+        let offset = ctl.av_offset_ms.load();
+        let want = if ctl.av_sync_auto.load(Ordering::Relaxed) && video_ms > 0.0 {
+            video_ms + offset - fixed_ms
+        } else {
+            base_ms + offset
+        };
+        // Згладжування ~0.5 с: ціль не «смикається» від шуму вимірювань.
+        target_ms += (want.clamp(base_ms, 700.0) - target_ms) * 0.02;
+        let target = target_ms * ms_to_samples;
+        let mut err = fe - target;
+        ctl.sync_delay_ms.store(target_ms - base_ms);
+        ctl.audio_latency_ms.store(fixed_ms + fe / ms_to_samples);
+
+        // Гістерезис: починаємо коригувати від 3 мс розбіжності, зупиняємось біля 1 мс.
+        if err.abs() > 3.0 * ms_to_samples {
+            correcting = true;
+        }
+        // Під час мови — 1 семпл на 100 (≈ 5 мс/с), у паузах — 1 на 12 (≈ 80 мс/с).
+        let interval = if ctl.speech.load(Ordering::Relaxed) { 100 } else { 12 };
+
         let avail = cons.slots();
-        if !primed && avail >= target {
+        if !primed && avail as f32 >= target {
             primed = true;
         }
 
+        let mut fe = fe;
         for _ in 0..n {
             let s = if primed {
-                match cons.pop() {
-                    Ok(v) => v,
-                    Err(_) => {
-                        // Недобір: глушимо до наступного накопичення буфера.
-                        primed = false;
-                        ctl.underruns.fetch_add(1, Ordering::Relaxed);
-                        0.0
+                let mut repeat = false;
+                if correcting {
+                    step += 1;
+                    if step >= interval {
+                        step = 0;
+                        if err > 0.0 {
+                            // Звук запізнюється більше, ніж треба — викидаємо семпл.
+                            if cons.pop().is_ok() {
+                                fe -= 1.0;
+                                err -= 1.0;
+                            }
+                        } else {
+                            // Треба більше затримки — повторюємо попередній семпл.
+                            repeat = true;
+                            fe += 1.0;
+                            err += 1.0;
+                        }
+                        ctl.drift_corrections.fetch_add(1, Ordering::Relaxed);
+                        if err.abs() < ms_to_samples {
+                            correcting = false;
+                        }
+                    }
+                }
+                if repeat {
+                    last
+                } else {
+                    match cons.pop() {
+                        Ok(v) => {
+                            last = v;
+                            v
+                        }
+                        Err(_) => {
+                            // Недобір: глушимо до наступного накопичення буфера.
+                            primed = false;
+                            ctl.underruns.fetch_add(1, Ordering::Relaxed);
+                            last = 0.0;
+                            0.0
+                        }
                     }
                 }
             } else {
                 0.0
             };
-
-            // Мікрофон і CABLE мають різні кварцові генератори → буфер повільно
-            // росте або спадає. Викидаємо/дублюємо по одному семплу — це нечутно.
-            since_fix += 1;
-            if primed && since_fix >= DRIFT_STEP {
-                let fill = cons.slots();
-                if fill > high {
-                    let _ = cons.pop();
-                    since_fix = 0;
-                    ctl.drift_corrections.fetch_add(1, Ordering::Relaxed);
-                }
-            }
             let b = s.to_le_bytes();
             for _ in 0..CH {
                 out.extend_from_slice(&b);
             }
         }
+        fill_ema = Some(fe);
         rc.write_to_device(&out, None)?;
     }
     client.stop_stream()?;

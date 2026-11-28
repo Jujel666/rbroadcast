@@ -66,6 +66,11 @@ impl Denoiser {
         self.df.hop_size
     }
 
+    /// Затримка моделі в семплах (виміряна при старті).
+    pub fn delay_samples(&self) -> usize {
+        self.delay
+    }
+
     pub fn set_atten_lim(&mut self, db: f32) {
         if (db - self.atten_lim_db).abs() > 0.01 {
             self.atten_lim_db = db;

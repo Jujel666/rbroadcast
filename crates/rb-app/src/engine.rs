@@ -81,6 +81,8 @@ impl Engine {
         c.air_db.store(a.air);
         c.deess.store(a.deess);
         c.leveler_enabled.store(a.leveler, Ordering::Relaxed);
+        c.av_sync_auto.store(cfg.general.av_sync, Ordering::Relaxed);
+        c.av_offset_ms.store(cfg.general.av_offset_ms);
 
         if !a.enabled {
             self.audio = None;
@@ -162,7 +164,7 @@ impl Engine {
         }
 
         if v.vcam && self.vcam.is_none() {
-            self.vcam = Some(VcamOutput::start(self.program_out.clone()));
+            self.vcam = Some(VcamOutput::start(self.program_out.clone(), self.audio_ctl.video_latency_ms.clone()));
         } else if !v.vcam {
             self.vcam = None;
         }

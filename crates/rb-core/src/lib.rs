@@ -5,6 +5,35 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// Знижує пріоритет поточного потоку (THREAD_PRIORITY_BELOW_NORMAL).
 /// Для важких відеопотоків: коли гра впирається в процесор, планувальник Windows
 /// віддає ядра спершу їй, а обробка камери бере вільний час. Аудіо цього не робить.
+/// Системний час QPC у 100-нс одиницях — та сама шкала, що й у позначок часу WASAPI
+/// (u64QPCPosition) і Media Foundation (MFGetSystemTime). Дає змогу порівнювати затримки
+/// звуку й відео одним годинником.
+pub fn qpc_100ns() -> i64 {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn QueryPerformanceCounter(c: *mut i64) -> i32;
+            fn QueryPerformanceFrequency(f: *mut i64) -> i32;
+        }
+        static FREQ: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        let f = *FREQ.get_or_init(|| {
+            let mut f = 0i64;
+            // SAFETY: валідний вказівник на локальну змінну.
+            unsafe { QueryPerformanceFrequency(&mut f) };
+            f.max(1)
+        });
+        let mut c = 0i64;
+        // SAFETY: валідний вказівник на локальну змінну.
+        unsafe { QueryPerformanceCounter(&mut c) };
+        (c as i128 * 10_000_000 / f as i128) as i64
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 pub fn lower_thread_priority() {
     #[cfg(windows)]
     {

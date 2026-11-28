@@ -246,7 +246,7 @@ fn run(cmd: Cmd) -> Result<()> {
                 println!("Збережено {} ({}x{})", path.display(), f.width, f.height);
                 return Ok(());
             }
-            let vcam = if no_vcam { None } else { Some(vcam::VcamOutput::start(fx.output.clone())) };
+            let vcam = if no_vcam { None } else { Some(vcam::VcamOutput::start(fx.output.clone(), Arc::new(rb_core::AtomicF32::new(0.0)))) };
             if let Some(secs) = bench {
                 std::thread::sleep(Duration::from_secs(secs));
                 if let Some(v) = &vcam {

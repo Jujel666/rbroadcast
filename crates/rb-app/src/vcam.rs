@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use rb_core::FrameSlot;
+use rb_core::{AtomicF32, FrameSlot};
 use rb_vcam::shm::{self, Shared};
 
 /// %ProgramFiles%\rbroadcast (64-бітна Program Files, навіть якщо Windows не на диску C:).
@@ -61,7 +61,9 @@ pub struct VcamOutput {
 }
 
 impl VcamOutput {
-    pub fn start(frames: Arc<FrameSlot>) -> Self {
+    /// `latency` — куди писати затримку відео (мс від зйомки до камери; 0 = клієнта немає),
+    /// за нею аудіо-пайплайн синхронізує звук.
+    pub fn start(frames: Arc<FrameSlot>, latency: Arc<AtomicF32>) -> Self {
         let state = Arc::new(AtomicU8::new(VcamState::Starting as u8));
         let client = Arc::new(AtomicBool::new(false));
         let running = Arc::new(AtomicBool::new(true));
@@ -72,7 +74,9 @@ impl VcamOutput {
                 .spawn(move || {
                     rb_core::lower_thread_priority();
                     rb_video::init_thread_pool();
-                    if let Err(e) = run(&frames, &state, &client, &running) {
+                    let r = run(&frames, &state, &client, &running, &latency);
+                    latency.store(0.0);
+                    if let Err(e) = r {
                         log::error!("віртуальна камера: {e:#}");
                         state.store(VcamState::Error as u8, Ordering::Relaxed);
                     }
@@ -106,7 +110,13 @@ impl Drop for VcamOutput {
     }
 }
 
-fn run(frames: &FrameSlot, state: &AtomicU8, client: &AtomicBool, running: &AtomicBool) -> Result<()> {
+fn run(
+    frames: &FrameSlot,
+    state: &AtomicU8,
+    client: &AtomicBool,
+    running: &AtomicBool,
+    latency: &AtomicF32,
+) -> Result<()> {
     if !rb_vcam::is_registered() {
         state.store(VcamState::NotInstalled as u8, Ordering::Relaxed);
         log::warn!("віртуальна камера не встановлена — виконай `rbroadcast vcam install`");
@@ -121,6 +131,7 @@ fn run(frames: &FrameSlot, state: &AtomicU8, client: &AtomicBool, running: &Atom
     let mut shared: Option<Shared> = None;
     let mut last_try = Instant::now() - Duration::from_secs(10);
     let mut gen = 0;
+    let mut lat_ema: Option<f32> = None;
 
     while running.load(Ordering::Relaxed) {
         if shared.is_none() && last_try.elapsed() > Duration::from_millis(200) {
@@ -133,6 +144,10 @@ fn run(frames: &FrameSlot, state: &AtomicU8, client: &AtomicBool, running: &Atom
         }
         let active = shared.as_ref().is_some_and(|s| s.client_active(1500));
         client.store(active, Ordering::Relaxed);
+        if !active {
+            lat_ema = None;
+            latency.store(0.0);
+        }
         state.store(
             if active { VcamState::Streaming } else { VcamState::WaitingClient } as u8,
             Ordering::Relaxed,
@@ -141,6 +156,16 @@ fn run(frames: &FrameSlot, state: &AtomicU8, client: &AtomicBool, running: &Atom
         if let Some(s) = &shared {
             shm::bgra_to_nv12(&f.data, f.width as usize, f.height as usize, &mut nv12);
             s.write(&nv12);
+            if active {
+                // Від зйомки до запису в спільну пам'ять + у середньому пів кадру, поки клієнт
+                // забере кадр (DLL віддає найсвіжіший на запит, з позначкою часу доставки).
+                let ms = f.captured_at.elapsed().as_secs_f32() * 1000.0 + 500.0 / shm::FPS as f32;
+                if ms < 1000.0 {
+                    let e = lat_ema.map_or(ms, |e| e + (ms - e) * 0.05);
+                    lat_ema = Some(e);
+                    latency.store(e);
+                }
+            }
         }
     }
     Ok(())

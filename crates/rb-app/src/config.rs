@@ -134,11 +134,15 @@ pub struct GeneralCfg {
     pub close_to_tray: bool,
     /// Згортання вікна (кнопка «_») теж ховає програму в трей.
     pub minimize_to_tray: bool,
+    /// Автоматично затримувати звук під відео віртуальної камери.
+    pub av_sync: bool,
+    /// Ручна поправка синхронізації, мс (додатне = звук пізніше).
+    pub av_offset_ms: f32,
 }
 
 impl Default for GeneralCfg {
     fn default() -> Self {
-        Self { game_mode: GameMode::Auto, close_to_tray: true, minimize_to_tray: true }
+        Self { game_mode: GameMode::Auto, close_to_tray: true, minimize_to_tray: true, av_sync: true, av_offset_ms: 0.0 }
     }
 }
 
