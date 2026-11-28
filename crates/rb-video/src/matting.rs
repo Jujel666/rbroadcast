@@ -122,24 +122,20 @@ impl Matting {
         // з усередненням блоків s×s при зменшенні.
         let plane = w * h;
         // Вхідний тензор створюється один раз на розмір і заповнюється на місці — без копіювання
-        // 12 MB щокадру. Значення пікселя → f16/f32 береться з таблиці (сума блоку s×s ≤ 255·s²).
+        // 12 MB щокадру.
         let shape = [1usize, 3, h, w];
         if self.fp16 {
             if self.src16.as_ref().is_none_or(|t| t.shape().iter().map(|&d| d as usize).ne(shape)) {
                 self.src16 = Some(Tensor::from_array((shape, vec![f16::ZERO; plane * 3])).map_err(|e| anyhow!("{e}"))?);
             }
-            let norm = 1.0 / (255.0 * (s * s) as f32);
-            let lut: Vec<f16> = (0..=255 * s * s).map(|v| f16::from_f32(v as f32 * norm)).collect();
             let t = self.src16.as_mut().expect("tensor");
-            to_planar(&frame.data, fw, s, w, t.extract_tensor_mut().1, &lut);
+            to_planar(&frame.data, fw, s, w, t.extract_tensor_mut().1);
         } else {
             if self.src32.as_ref().is_none_or(|t| t.shape().iter().map(|&d| d as usize).ne(shape)) {
                 self.src32 = Some(Tensor::from_array((shape, vec![0f32; plane * 3])).map_err(|e| anyhow!("{e}"))?);
             }
-            let norm = 1.0 / (255.0 * (s * s) as f32);
-            let lut: Vec<f32> = (0..=255 * s * s).map(|v| v as f32 * norm).collect();
             let t = self.src32.as_mut().expect("tensor");
-            to_planar(&frame.data, fw, s, w, t.extract_tensor_mut().1, &lut);
+            to_planar(&frame.data, fw, s, w, t.extract_tensor_mut().1);
         }
         let ratio = Tensor::from_array(([1usize], vec![self.downsample]))
             .map_err(|e| anyhow!("{e}"))?;
@@ -211,48 +207,70 @@ impl Matting {
     }
 }
 
-/// BGRA кадр (ширина `fw`) -> три площини R, G, B шириною `w` у `out` (len = 3*w*h).
-fn to_planar<T: Copy + Send + Sync>(
-    bgra: &[u8],
-    fw: usize,
-    s: usize,
-    w: usize,
-    out: &mut [T],
-    lut: &[T],
-) {
+/// Тип елемента вхідного тензора: заповнення рядка з f32.
+trait PlaneElem: Copy + Send + Sync {
+    fn fill(dst: &mut [Self], src: &[f32]);
+}
+
+impl PlaneElem for f32 {
+    fn fill(dst: &mut [f32], src: &[f32]) {
+        dst.copy_from_slice(src);
+    }
+}
+
+impl PlaneElem for f16 {
+    /// Пакетне перетворення: інструкції F16C (по 8 значень за раз) замість поелементного.
+    fn fill(dst: &mut [f16], src: &[f32]) {
+        use half::slice::HalfFloatSliceExt;
+        dst.convert_from_f32_slice(src);
+    }
+}
+
+/// BGRA кадр (ширина `fw`) -> три площини R, G, B (0..1) шириною `w` у `out` (len = 3*w*h).
+/// Рядок спершу розкладається на три f32-рядки (векторизується), потім пакетно в тип тензора.
+fn to_planar<T: PlaneElem>(bgra: &[u8], fw: usize, s: usize, w: usize, out: &mut [T]) {
     let plane = out.len() / 3;
     let (r, rest) = out.split_at_mut(plane);
     let (g, b) = rest.split_at_mut(plane);
+    let norm = 1.0 / (255.0 * (s * s) as f32);
     r.par_chunks_mut(w)
         .zip(g.par_chunks_mut(w))
         .zip(b.par_chunks_mut(w))
         .enumerate()
-        .for_each(|(y, ((r, g), b))| {
-            if s == 1 {
-                let row = &bgra[y * fw * 4..(y * fw + w) * 4];
-                for (x, p) in row.chunks_exact(4).enumerate() {
-                    b[x] = lut[p[0] as usize];
-                    g[x] = lut[p[1] as usize];
-                    r[x] = lut[p[2] as usize];
-                }
-                return;
-            }
-            for x in 0..w {
-                let mut acc = [0u32; 3];
-                for dy in 0..s {
-                    let row = &bgra[((y * s + dy) * fw + x * s) * 4..];
-                    for dx in 0..s {
-                        let p = &row[dx * 4..dx * 4 + 3];
-                        acc[0] += p[0] as u32;
-                        acc[1] += p[1] as u32;
-                        acc[2] += p[2] as u32;
+        .for_each_init(
+            || vec![0f32; w * 3],
+            |tmp, (y, ((r, g), b))| {
+                let (tr, rest) = tmp.split_at_mut(w);
+                let (tg, tb) = rest.split_at_mut(w);
+                if s == 1 {
+                    let (px, _) = bgra[y * fw * 4..(y * fw + w) * 4].as_chunks::<4>();
+                    for (((p, r), g), b) in px.iter().zip(tr.iter_mut()).zip(tg.iter_mut()).zip(tb.iter_mut()) {
+                        *b = p[0] as f32 * norm;
+                        *g = p[1] as f32 * norm;
+                        *r = p[2] as f32 * norm;
+                    }
+                } else {
+                    for x in 0..w {
+                        let mut acc = [0u32; 3];
+                        for dy in 0..s {
+                            let row = &bgra[((y * s + dy) * fw + x * s) * 4..];
+                            for dx in 0..s {
+                                let p = &row[dx * 4..dx * 4 + 3];
+                                acc[0] += p[0] as u32;
+                                acc[1] += p[1] as u32;
+                                acc[2] += p[2] as u32;
+                            }
+                        }
+                        tb[x] = acc[0] as f32 * norm;
+                        tg[x] = acc[1] as f32 * norm;
+                        tr[x] = acc[2] as f32 * norm;
                     }
                 }
-                b[x] = lut[acc[0] as usize];
-                g[x] = lut[acc[1] as usize];
-                r[x] = lut[acc[2] as usize];
-            }
-        });
+                T::fill(r, tr);
+                T::fill(g, tg);
+                T::fill(b, tb);
+            },
+        );
 }
 
 /// Білінійне збільшення одноканальної маски.
@@ -275,4 +293,32 @@ fn upscale_bilinear(src: &[f32], sw: usize, sh: usize, dst: &mut [f32], dw: usiz
             *d = top + (bot - top) * ty;
         }
     });
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn bench_planar() {
+        let (w, h) = (1920usize, 1080usize);
+        let data: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let mut out = vec![f16::ZERO; w * h * 3];
+        let n = 30;
+        let t0 = std::time::Instant::now();
+        for _ in 0..n { to_planar(&data, w, 1, w, &mut out); }
+        println!("to_planar  {:.2} мс", t0.elapsed().as_secs_f64() * 1000.0 / n as f64);
+        // Точність: R першого пікселя (байт 2) у площині R.
+        assert!((out[0].to_f32() - data[2] as f32 / 255.0).abs() < 1e-3);
+        assert!((out[w * h * 2].to_f32() - data[0] as f32 / 255.0).abs() < 1e-3);
+        let pha = vec![f16::from_f32(0.5); w * h];
+        let mut dst = vec![0f32; w * h];
+        let t0 = std::time::Instant::now();
+        for _ in 0..n {
+            for (d, s) in dst.iter_mut().zip(&pha) { *d = s.to_f32().clamp(0.0, 1.0); }
+            std::hint::black_box(&dst);
+        }
+        println!("pha f16    {:.2} мс", t0.elapsed().as_secs_f64() * 1000.0 / n as f64);
+    }
 }

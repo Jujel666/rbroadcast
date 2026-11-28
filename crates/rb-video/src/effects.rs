@@ -282,8 +282,9 @@ fn compose_loop(
 /// Змішування переднього плану з фоном. Буфери перевикористовуються між кадрами.
 #[derive(Default)]
 pub struct Compositor {
-    small: Vec<f32>,
-    tmp: Vec<f32>,
+    /// Зменшена в DOWN разів копія кадру: сума блоку 4×4 (значення ×16, 0..=4080).
+    small: Vec<[u16; 3]>,
+    tmp: Vec<[u16; 3]>,
     replace_cache: Option<(u64, u32, u32, Vec<u8>)>,
     /// Вихідні кадри для повторного використання: свіжі 8 MB щокадру — це тисячі page fault-ів
     /// з обнуленням сторінок ядром (кілька мс CPU на кадр).
@@ -341,14 +342,11 @@ impl Compositor {
                             return;
                         }
                         // 1) вертикальна інтерполяція двох рядків маленького зображення (дешево: sw*3)
-                        let fy = ((y as f32 + 0.5) / DOWN as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
-                        let y0 = fy as usize;
-                        let y1 = (y0 + 1).min(sh - 1);
-                        let ty = fy - y0 as f32;
-                        let (r0, r1) = (&small[y0 * sw * 3..(y0 + 1) * sw * 3], &small[y1 * sw * 3..(y1 + 1) * sw * 3]);
-                        for ((v, a), b) in vrow.as_flattened_mut().iter_mut().zip(r0).zip(r1) {
-                            // SAFETY: інтерполяція значень 0..255, ×8 — у межах 0..=2040.
-                            *v = unsafe { ((a + (b - a) * ty) * 8.0 + 0.5).to_int_unchecked::<i32>() } as u16;
+                        let (y0, y1, t) = vrow_taps(y, sh);
+                        let (r0, r1) = (small[y0 * sw..(y0 + 1) * sw].as_flattened(), small[y1 * sw..(y1 + 1) * sw].as_flattened());
+                        // (a·(8-t) + b·t) / 16: з ×16 у ×8; максимум 4080·8 — вміщається в u16.
+                        for ((v, &a), &b) in vrow.as_flattened_mut().iter_mut().zip(r0).zip(r1) {
+                            *v = (a * (8 - t) + b * t + 8) >> 4;
                         }
                         // 2) горизонтальна інтерполяція у рядок фону, потім змішування без розгалужень
                         upscale4_row(vrow, brow);
@@ -379,26 +377,20 @@ impl Compositor {
         arc
     }
 
+    /// Сума кожного блоку 4×4 (без ділення — ×16), цілочисельно; рядки паралельно.
     fn downscale(&mut self, f: &Frame, sw: usize, sh: usize) {
         let w = f.width as usize;
-        self.small.resize(sw * sh * 3, 0.0);
-        self.small.par_chunks_mut(sw * 3).enumerate().for_each(|(sy, row)| {
-            let mut acc = vec![[0u32; 3]; sw];
+        self.small.resize(sw * sh, [0; 3]);
+        self.small.par_chunks_mut(sw).enumerate().for_each(|(sy, row)| {
+            row.fill([0; 3]);
             for dy in 0..DOWN {
                 let line = &f.data[(sy * DOWN + dy) * w * 4..][..sw * DOWN * 4];
-                for (a, block) in acc.iter_mut().zip(line.chunks_exact(DOWN * 4)) {
-                    for p in block.chunks_exact(4) {
-                        a[0] += p[0] as u32;
-                        a[1] += p[1] as u32;
-                        a[2] += p[2] as u32;
+                let (blocks, _) = line.as_chunks::<16>();
+                for (a, p) in row.iter_mut().zip(blocks) {
+                    for c in 0..3 {
+                        a[c] += p[c] as u16 + p[4 + c] as u16 + p[8 + c] as u16 + p[12 + c] as u16;
                     }
                 }
-            }
-            let n = 1.0 / (DOWN * DOWN) as f32;
-            for (o, a) in row.chunks_exact_mut(3).zip(&acc) {
-                o[0] = a[0] as f32 * n;
-                o[1] = a[1] as f32 * n;
-                o[2] = a[2] as f32 * n;
             }
         });
     }
@@ -559,54 +551,59 @@ fn blend_rows<const N: usize, const STEP: usize>(
     );
 }
 
-/// Box blur для 3-канального зображення (горизонталь + вертикаль), ковзна сума — O(1) на піксель.
-fn box_blur(img: &mut [f32], tmp: &mut Vec<f32>, w: usize, h: usize, r: usize) {
-    tmp.resize(img.len(), 0.0);
-    blur_pass::<3>(img, tmp, w, h, r, true);
-    blur_pass::<3>(tmp, img, w, h, r, false);
+/// Рядки маленького зображення для вертикальної інтерполяції рядка `y` повного кадру
+/// і вага другого з них у восьмих (для DOWN = 4 частки рівно 1/8, 3/8, 5/8, 7/8).
+#[inline]
+fn vrow_taps(y: usize, sh: usize) -> (usize, usize, u16) {
+    let fy = ((y as f32 + 0.5) / DOWN as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+    let y0 = fy as usize;
+    let t = ((fy - y0 as f32) * 8.0 + 0.5) as u16;
+    (y0, (y0 + 1).min(sh - 1), t.min(8))
 }
 
-/// Box blur для одноканальної маски.
-#[cfg(test)]
-fn box_blur_1(img: &mut [f32], tmp: &mut Vec<f32>, w: usize, h: usize, r: usize) {
-    tmp.resize(img.len(), 0.0);
-    blur_pass::<1>(img, tmp, w, h, r, true);
-    blur_pass::<1>(tmp, img, w, h, r, false);
-}
-
-fn blur_pass<const C: usize>(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, horiz: bool) {
-    let (len, lines) = if horiz { (w, h) } else { (h, w) };
-    let norm = 1.0 / (2 * r + 1) as f32;
-    let idx = move |line: usize, i: usize| if horiz { line * w + i } else { i * w + line };
-    // Паралелимо по лініях; для вертикального проходу записи розкидані, тому пишемо через сирий вказівник.
-    let dst_ptr = SendPtr(dst.as_mut_ptr());
-    (0..lines).into_par_iter().for_each(|line| {
-        let dst = dst_ptr;
-        // Стартове вікно [-r, r]; за межами рядка повторюємо крайній піксель.
-        let mut acc = [0f32; C];
+/// Box blur (горизонталь + вертикаль) цілочисельно, ковзна сума — O(1) на піксель.
+fn box_blur(img: &mut [[u16; 3]], tmp: &mut Vec<[u16; 3]>, w: usize, h: usize, r: usize) {
+    tmp.resize(img.len(), [0; 3]);
+    let n = (2 * r + 1) as u32;
+    // x / n ≈ (x · mul) >> 16; x ≤ 29·4080, x·mul < 2³².
+    let mul = (65536 + n / 2) / n;
+    let div = |a: u32| ((a * mul + 32768) >> 16) as u16;
+    // Горизонтальний прохід: рядки незалежні — паралельно.
+    tmp.par_chunks_mut(w).zip(img.par_chunks(w)).for_each(|(dst, src)| {
+        let last = w - 1;
+        let mut acc = [0u32; 3];
         for k in 0..=2 * r {
-            let j = (k as isize - r as isize).clamp(0, len as isize - 1) as usize;
-            for c in 0..C {
-                acc[c] += src[idx(line, j) * C + c];
+            let p = src[k.saturating_sub(r).min(last)];
+            for c in 0..3 {
+                acc[c] += p[c] as u32;
             }
         }
-        for i in 0..len {
-            for c in 0..C {
-                unsafe { *dst.0.add(idx(line, i) * C + c) = acc[c] * norm };
-            }
-            let out_j = (i as isize - r as isize).clamp(0, len as isize - 1) as usize;
-            let in_j = (i + r + 1).min(len - 1);
-            for c in 0..C {
-                acc[c] += src[idx(line, in_j) * C + c] - src[idx(line, out_j) * C + c];
+        for i in 0..w {
+            dst[i] = acc.map(div);
+            let (pin, pout) = (src[(i + r + 1).min(last)], src[i.saturating_sub(r)]);
+            for c in 0..3 {
+                acc[c] = acc[c] + pin[c] as u32 - pout[c] as u32;
             }
         }
     });
+    // Вертикальний прохід рядками (весь рядок сум разом — послідовний доступ, векторизується).
+    let last = h - 1;
+    let mut acc = vec![0u32; w * 3];
+    let row = |y: usize| tmp[y * w..(y + 1) * w].as_flattened();
+    for k in 0..=2 * r {
+        for (a, &v) in acc.iter_mut().zip(row(k.saturating_sub(r).min(last))) {
+            *a += v as u32;
+        }
+    }
+    for y in 0..h {
+        let dst = img[y * w..(y + 1) * w].as_flattened_mut();
+        let (rin, rout) = (row((y + r + 1).min(last)), row(y.saturating_sub(r)));
+        for (((d, a), &i), &o) in dst.iter_mut().zip(acc.iter_mut()).zip(rin).zip(rout) {
+            *d = div(*a);
+            *a = *a + i as u32 - o as u32;
+        }
+    }
 }
-
-#[derive(Clone, Copy)]
-struct SendPtr(*mut f32);
-unsafe impl Send for SendPtr {}
-unsafe impl Sync for SendPtr {}
 
 trait CloneMeta {
     fn clone_meta(&self) -> Frame;
@@ -632,15 +629,17 @@ mod tests {
     #[test]
     fn box_blur_preserves_constant_and_smooths_step() {
         let (w, h) = (32, 8);
-        let mut img: Vec<f32> = (0..w * h).map(|i| if i % w < w / 2 { 0.0 } else { 1.0 }).collect();
+        let mut img: Vec<[u16; 3]> = (0..w * h).map(|i| if i % w < w / 2 { [0; 3] } else { [4080; 3] }).collect();
         let mut tmp = Vec::new();
-        box_blur_1(&mut img, &mut tmp, w, h, 3);
+        box_blur(&mut img, &mut tmp, w, h, 3);
         // Далеко від сходинки значення не змінюються.
-        assert!((img[0] - 0.0).abs() < 1e-5);
-        assert!((img[w - 1] - 1.0).abs() < 1e-5);
+        assert_eq!(img[0], [0; 3]);
+        assert_eq!(img[w - 1], [4080; 3]);
         // На сходинці — проміжне значення.
-        let mid = img[w / 2];
-        assert!(mid > 0.3 && mid < 0.8, "{mid}");
+        let mid = img[w / 2][0];
+        assert!(mid > 1200 && mid < 3300, "{mid}");
+        // Вертикально стала картинка лишається сталою.
+        assert!(img.chunks(w).all(|r| r == &img[..w]));
     }
 }
 
@@ -718,5 +717,44 @@ mod bench {
             }
             println!("{mode:?} soft={soft}: {:.2} мс/кадр (wall)", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
         }
+    }
+}
+
+#[cfg(test)]
+mod bench_stages {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn bench_stages() {
+        let (w, h) = (1920usize, 1080usize);
+        let data: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let f = Frame { width: w as u32, height: h as u32, data, timestamp_hns: 0, captured_at: Instant::now(), seq: 1 };
+        let alpha: Vec<f32> = (0..w * h)
+            .map(|i| { let x = (i % w) as f32 / w as f32; (1.0 - ((x - 0.5).abs() - 0.2) * 40.0).clamp(0.0, 1.0) })
+            .collect();
+        let mut c = Compositor::default();
+        let (sw, sh) = (w / DOWN, h / DOWN);
+        let n = 50;
+        let t = |name: &str, f: &mut dyn FnMut()| {
+            f();
+            let t0 = Instant::now();
+            for _ in 0..n { f(); }
+            println!("{name:12} {:.2} мс", t0.elapsed().as_secs_f64() * 1000.0 / n as f64);
+        };
+        t("downscale", &mut || c.downscale(&f, sw, sh));
+        let r = (2.0 + 0.3 * 12.0) as usize;
+        let mut small = c.small.clone();
+        let mut tmp = Vec::new();
+        t("boxblur x3", &mut || for _ in 0..3 { box_blur(&mut small, &mut tmp, sw, sh, r) });
+        let mut b = RowBufs::new(w);
+        t("weights0.3", &mut || for y in 0..h { std::hint::black_box(b.weights(&alpha, w, h, y, 0.3)); });
+        t("weights0", &mut || for y in 0..h { std::hint::black_box(b.weights(&alpha, w, h, y, 0.0)); });
+        let mut vrow = vec![[0u16; 3]; sw];
+        let mut brow = vec![[0u8; 3]; w];
+        t("upscale4", &mut || for _ in 0..h { upscale4_row(&vrow, &mut brow); std::hint::black_box(&brow); });
+        let mut out = vec![0u8; w * 4];
+        let a_row = vec![128u16; w];
+        t("blend_row", &mut || for y in 0..h { blend_row::<3, 1>(&mut out, &f.data[y * w * 4..(y + 1) * w * 4], &a_row, &brow); std::hint::black_box(&out); });
     }
 }

@@ -222,27 +222,20 @@ pub fn bgra_to_nv12(src: &[u8], sw: usize, sh: usize, dst: &mut [u8]) {
             };
             let (r0, r1) = (row(py * 2), row(py * 2 + 1));
             if same {
-                // Швидкий шлях без масштабування: пари пікселів фіксованого розміру, без таблиці
-                // стовпців — компілятор векторизує.
+                // Швидкий шлях без масштабування: прості окремі цикли в 16-бітній арифметиці —
+                // компілятор векторизує по 16 пікселів (AVX2).
+                luma_row(r0, y0);
+                luma_row(r1, y1);
                 let (p0, _) = r0.as_chunks::<8>();
                 let (p1, _) = r1.as_chunks::<8>();
-                let (o0, _) = y0.as_chunks_mut::<2>();
-                let (o1, _) = y1.as_chunks_mut::<2>();
                 let (ouv, _) = uv.as_chunks_mut::<2>();
-                let n = (w / 2).min(p0.len()).min(p1.len()).min(o0.len()).min(o1.len()).min(ouv.len());
-                for i in 0..n {
-                    let (a, b) = (p0[i], p1[i]);
-                    let px = |p: &[u8; 8], k: usize| (p[k * 4 + 2] as i32, p[k * 4 + 1] as i32, p[k * 4] as i32);
-                    let (ra, ga, ba) = px(&a, 0);
-                    let (rb, gb, bb) = px(&a, 1);
-                    let (rc, gc, bc) = px(&b, 0);
-                    let (rd, gd, bd) = px(&b, 1);
-                    o0[i] = [luma(ra, ga, ba), luma(rb, gb, bb)];
-                    o1[i] = [luma(rc, gc, bc), luma(rd, gd, bd)];
-                    let (r, g, b) = ((ra + rb + rc + rd) >> 2, (ga + gb + gc + gd) >> 2, (ba + bb + bc + bd) >> 2);
-                    ouv[i] = [
-                        (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8,
-                        (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8,
+                for ((o, a), b) in ouv.iter_mut().zip(p0).zip(p1) {
+                    // Середнє 2×2 (≤ 255), далі зі знаком: |±112·255| + 128 вміщається в i16.
+                    let avg = |c: usize| ((a[c] as u16 + a[4 + c] as u16 + b[c] as u16 + b[4 + c] as u16 + 2) >> 2) as i16;
+                    let (bl, g, r) = (avg(0), avg(1), avg(2));
+                    *o = [
+                        (((-38 * r - 74 * g + 112 * bl + 128) >> 8) + 128) as u8,
+                        (((112 * r - 94 * g - 18 * bl + 128) >> 8) + 128) as u8,
                     ];
                 }
                 return;
@@ -264,6 +257,15 @@ pub fn bgra_to_nv12(src: &[u8], sw: usize, sh: usize, dst: &mut [u8]) {
                 uv[x + 1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
             }
         });
+}
+
+/// Y (BT.601, обмежений діапазон) для рядка BGRA. 66+129+25 = 220; 220·255 + 128 < 65536.
+#[inline]
+fn luma_row(src: &[u8], out: &mut [u8]) {
+    let (px, _) = src.as_chunks::<4>();
+    for (o, p) in out.iter_mut().zip(px) {
+        *o = (((66 * p[2] as u16 + 129 * p[1] as u16 + 25 * p[0] as u16 + 128) >> 8) + 16) as u8;
+    }
 }
 
 #[cfg(test)]
