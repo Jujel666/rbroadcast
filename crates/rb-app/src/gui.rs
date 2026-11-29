@@ -104,6 +104,7 @@ struct App {
     /// Результат встановлення віртуальної камери (виконується у фоні — чекає на UAC).
     install_rx: Option<Receiver<String>>,
     shown_at: Option<Instant>,
+    started: Instant,
     meter_in: Meter,
     meter_out: Meter,
     proc: crate::perf::ProcStats,
@@ -352,6 +353,7 @@ impl App {
             status: String::new(),
             install_rx: None,
             shown_at: None,
+            started: Instant::now(),
             meter_in: Meter::default(),
             meter_out: Meter::default(),
             proc: Default::default(),
@@ -843,6 +845,11 @@ impl eframe::App for App {
         }
         if self.quitting || ctx.input(|i| i.viewport().close_requested()) {
             let _ = self.cfg.save();
+        }
+        // Запуск у треї (--minimized): eframe після першого кадру сам робить вікно видимим
+        // (його ViewportInfo::visible() не знає про сховане вікно). Перші секунди тримаємо схованим.
+        if !self.visible && !self.quitting && self.started.elapsed() < Duration::from_secs(5) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         // Одразу після показу Windows ще може повідомляти «згорнуте» — даємо вікну розгорнутись.

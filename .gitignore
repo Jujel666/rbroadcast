@@ -11,3 +11,4 @@
 # Інсталятор
 /dist
 /installer/stage
+perflogs/
