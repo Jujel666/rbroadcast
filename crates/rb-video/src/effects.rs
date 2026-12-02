@@ -56,6 +56,11 @@ pub struct EffectSettings {
     pub infer_scale: AtomicU8,
     /// Пауза: результат ніхто не дивиться (вікно сховане, камеру не відкрито) — не навантажуємо GPU/CPU.
     pub paused: AtomicBool,
+    /// Відзеркалення по горизонталі / вертикалі.
+    pub mirror_h: AtomicBool,
+    pub mirror_v: AtomicBool,
+    /// Автокадрування: кадр плавно стежить за людиною (потребує маски RVM).
+    pub auto_frame: AtomicBool,
 }
 
 impl Default for EffectSettings {
@@ -70,6 +75,9 @@ impl Default for EffectSettings {
                 std::env::var("RB_INFER_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
             ),
             paused: AtomicBool::new(false),
+            mirror_h: AtomicBool::new(false),
+            mirror_v: AtomicBool::new(false),
+            auto_frame: AtomicBool::new(false),
         }
     }
 }
@@ -200,8 +208,8 @@ fn run(
         let t0 = Instant::now();
         let mode = settings.mode();
 
-        if mode == BgMode::Off {
-            // Без ефекту GPU не використовується взагалі.
+        if mode == BgMode::Off && !settings.auto_frame.load(Ordering::Relaxed) {
+            // Без ефекту й автокадрування GPU не використовується взагалі.
             was_off = true;
             if tx.send(Job { frame, alpha: Vec::new(), mode, t0, timings: [0.0; 3] }).is_err() {
                 break;
@@ -248,16 +256,32 @@ fn compose_loop(
     stats: Arc<EffectStats>,
 ) {
     let mut comp = Compositor::default();
+    let mut framer = crate::framing::AutoFrame::default();
+    let mut xform = crate::framing::Transformer::default();
     let mut fps_t0 = Instant::now();
     let mut fps_n = 0u32;
     while let Ok(job) = rx.recv() {
         let tc = Instant::now();
-        if job.mode == BgMode::Off {
-            // Без ефекту — той самий кадр камери, без копіювання 8 MB.
-            output.publish_arc(job.frame.clone());
+        let (w, h) = (job.frame.width as usize, job.frame.height as usize);
+        if settings.auto_frame.load(Ordering::Relaxed) {
+            if !job.alpha.is_empty() {
+                framer.update(&job.alpha, w, h);
+            }
         } else {
-            let out = comp.compose(&job.frame, &job.alpha, job.mode, &settings);
-            output.publish_arc(out);
+            framer.reset();
+        }
+        // Без ефекту — той самий кадр камери, без копіювання 8 MB.
+        let base =
+            if job.mode == BgMode::Off { job.frame.clone() } else { comp.compose(&job.frame, &job.alpha, job.mode, &settings) };
+        let out = xform.apply(
+            &base,
+            framer.crop(w, h),
+            settings.mirror_h.load(Ordering::Relaxed),
+            settings.mirror_v.load(Ordering::Relaxed),
+        );
+        drop(base);
+        output.publish_arc(out);
+        if job.mode != BgMode::Off {
             let t = job.timings;
             *stats.breakdown.lock().unwrap() = format!(
                 "підготовка {:.1} | мережа {:.1} | виходи {:.1} | композит {:.1} мс",
@@ -266,6 +290,8 @@ fn compose_loop(
                 t[2],
                 tc.elapsed().as_secs_f32() * 1000.0
             );
+        }
+        if !job.alpha.is_empty() {
             // Повертаємо буфер маски для повторного використання (без алокацій 8 MB щокадру).
             let _ = ret.send(job.alpha);
         }
@@ -293,24 +319,36 @@ pub struct Compositor {
 
 const DOWN: usize = 4;
 
-impl Compositor {
-    /// Вільний буфер з пулу (його вже ніхто не читає) або новий.
-    fn take_buffer(&mut self, f: &Frame) -> Arc<Frame> {
-        let len = f.data.len();
-        let free = self.pool.iter().rposition(|a| Arc::strong_count(a) == 1 && a.data.len() == len);
-        let mut arc = match free {
-            Some(i) => self.pool.swap_remove(i),
-            None => {
-                if self.pool.len() >= 4 {
-                    self.pool.remove(0); // ще зайнятий кимось — просто забуваємо
-                }
-                Arc::new(Frame { data: vec![0u8; len], ..f.clone_meta() })
+/// Вільний буфер з пулу (його вже ніхто не читає) або новий, з метаданими кадру `f`.
+/// Вміст буфера — старий: викликач перезаписує всі пікселі.
+pub(crate) fn take_pooled(pool: &mut Vec<Arc<Frame>>, f: &Frame) -> Arc<Frame> {
+    let len = f.data.len();
+    let free = pool.iter().rposition(|a| Arc::strong_count(a) == 1 && a.data.len() == len);
+    let mut arc = match free {
+        Some(i) => pool.swap_remove(i),
+        None => {
+            if pool.len() >= 4 {
+                pool.remove(0); // ще зайнятий кимось — просто забуваємо
             }
-        };
-        let fr = Arc::get_mut(&mut arc).expect("буфер вільний");
-        let data = std::mem::take(&mut fr.data);
-        *fr = Frame { data, ..f.clone_meta() };
-        arc
+            Arc::new(Frame { data: vec![0u8; len], ..f.clone_meta() })
+        }
+    };
+    let fr = Arc::get_mut(&mut arc).expect("буфер вільний");
+    let data = std::mem::take(&mut fr.data);
+    *fr = Frame { data, ..f.clone_meta() };
+    arc
+}
+
+/// Повертає буфер у пул після публікації (щоб наступні кадри його перевикористали).
+pub(crate) fn keep_pooled(pool: &mut Vec<Arc<Frame>>, a: &Arc<Frame>) {
+    if !pool.iter().any(|p| Arc::ptr_eq(p, a)) {
+        pool.push(a.clone());
+    }
+}
+
+impl Compositor {
+    fn take_buffer(&mut self, f: &Frame) -> Arc<Frame> {
+        take_pooled(&mut self.pool, f)
     }
 
     pub fn compose(&mut self, f: &Frame, alpha: &[f32], mode: BgMode, s: &EffectSettings) -> Arc<Frame> {

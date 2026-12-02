@@ -110,6 +110,9 @@ impl Engine {
         s.set_mode(v.mode.into());
         s.blur.store(v.blur);
         s.edge_soften.store(v.edge_soften);
+        s.mirror_h.store(v.mirror_h, Ordering::Relaxed);
+        s.mirror_v.store(v.mirror_v, Ordering::Relaxed);
+        s.auto_frame.store(v.auto_frame, Ordering::Relaxed);
         *s.remove_color.lock().unwrap() = v.remove_color;
         let light = self.game.is_light(cfg.general.game_mode);
         s.infer_scale.store(if light { 2 } else { 1 }, Ordering::Relaxed);

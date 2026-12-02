@@ -2,6 +2,7 @@
 
 pub mod capture;
 pub mod effects;
+pub mod framing;
 pub mod matting;
 
 pub use capture::{camera_modes, list_cameras, mf_init, Capture, CaptureConfig, CaptureStats};

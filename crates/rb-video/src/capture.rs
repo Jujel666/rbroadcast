@@ -3,9 +3,8 @@
 //! Камера віддає MJPEG (для 1080p30 на C920 це єдиний варіант), Source Reader сам
 //! вставляє декодер і конвертер кольору та віддає нам BGRA (RGB32) кадри.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -65,6 +64,43 @@ impl Default for CaptureConfig {
 pub struct CaptureStats {
     pub fps: rb_core::AtomicF32,
     pub mode: std::sync::Mutex<String>,
+    /// Остання проблема з камерою для UI (порожньо — все гаразд).
+    pub problem: std::sync::Mutex<String>,
+    /// Скільки разів потік камери перезапускали (вартовий або кнопка).
+    pub restarts: AtomicU32,
+}
+
+/// Без кадрів довше за це (коли камеру хтось дивиться) — вважаємо, що драйвер завис.
+const STALL: Duration = Duration::from_secs(5);
+
+/// Спільний стан потоків камери.
+struct Shared {
+    cfg: CaptureConfig,
+    frames: Arc<FrameSlot>,
+    stats: Arc<CaptureStats>,
+    paused: Arc<AtomicBool>,
+    running: AtomicBool,
+    /// Покоління робочого потоку: перезапуск збільшує його, і старий потік (навіть якщо
+    /// він висить у ReadSample драйвера) після пробудження тихо завершується.
+    gen: AtomicU64,
+    t0: Instant,
+    /// Мс від `t0`, коли потік востаннє подавав ознаки життя (кадр, спроба відкриття, пауза).
+    last_ok_ms: AtomicU64,
+}
+
+impl Shared {
+    fn alive(&self, gen: u64) -> bool {
+        self.running.load(Ordering::Relaxed) && self.gen.load(Ordering::Relaxed) == gen
+    }
+    fn touch(&self) {
+        self.last_ok_ms.store(self.t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+    fn since_ok(&self) -> Duration {
+        self.t0.elapsed().saturating_sub(Duration::from_millis(self.last_ok_ms.load(Ordering::Relaxed)))
+    }
+    fn set_problem(&self, s: impl Into<String>) {
+        *self.stats.problem.lock().unwrap() = s.into();
+    }
 }
 
 pub struct Capture {
@@ -73,48 +109,99 @@ pub struct Capture {
     /// Результат ніхто не дивиться: веб-камера закривається повністю (світлодіод гасне)
     /// і відкривається знову, коли з'являється глядач.
     pub paused: Arc<AtomicBool>,
-    running: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    sh: Arc<Shared>,
+}
+
+/// Запускає робочий потік покоління `gen`. Потоки не join-имо: завислий у драйвері потік
+/// заблокував би вимкнення камери чи вихід із програми.
+fn spawn_worker(sh: &Arc<Shared>, gen: u64, delay: Duration) {
+    let sh = sh.clone();
+    let _ = std::thread::Builder::new().name("rb-video-capture".into()).spawn(move || {
+        rb_core::lower_thread_priority();
+        if let Err(e) = mf_init() {
+            log::error!("Media Foundation: {e:#}");
+            return;
+        }
+        // Дати попередньому потоку звільнити пристрій.
+        std::thread::sleep(delay);
+        while sh.alive(gen) {
+            sh.touch();
+            if sh.paused.load(Ordering::Relaxed) {
+                // Камера закрита, поки немає глядачів (вікно сховане, віртуальну камеру
+                // ніхто не відкрив). Перевіряємо часто, щоб старт був швидким.
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            if let Err(e) = capture_loop(&sh, gen) {
+                if !sh.alive(gen) {
+                    break;
+                }
+                warn!("камера: {e:#}. Перезапуск через 2 с");
+                sh.set_problem(format!("{e:#}"));
+                sh.stats.fps.store(0.0);
+                for _ in 0..20 {
+                    if !sh.alive(gen) {
+                        break;
+                    }
+                    sh.touch();
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    });
 }
 
 impl Capture {
     pub fn start(cfg: CaptureConfig) -> Result<Self> {
         let frames = Arc::new(FrameSlot::default());
         let stats = Arc::new(CaptureStats::default());
-        let running = Arc::new(AtomicBool::new(true));
         let paused = Arc::new(AtomicBool::new(cfg.start_paused));
-        let thread = {
-            let (frames, stats, running, paused) = (frames.clone(), stats.clone(), running.clone(), paused.clone());
-            std::thread::Builder::new().name("rb-video-capture".into()).spawn(move || {
-                rb_core::lower_thread_priority();
-                if let Err(e) = mf_init() {
-                    log::error!("Media Foundation: {e:#}");
-                    return;
-                }
-                while running.load(Ordering::Relaxed) {
-                    if paused.load(Ordering::Relaxed) {
-                        // Камера закрита, поки немає глядачів (вікно сховане, віртуальну камеру
-                        // ніхто не відкрив). Перевіряємо часто, щоб старт був швидким.
-                        std::thread::sleep(Duration::from_millis(50));
-                        continue;
+        let sh = Arc::new(Shared {
+            cfg,
+            frames: frames.clone(),
+            stats: stats.clone(),
+            paused: paused.clone(),
+            running: AtomicBool::new(true),
+            gen: AtomicU64::new(0),
+            t0: Instant::now(),
+            last_ok_ms: AtomicU64::new(0),
+        });
+        spawn_worker(&sh, 0, Duration::ZERO);
+        // Вартовий: камера мала б давати кадри, а їх немає вже STALL — перезапускаємо потік.
+        {
+            let sh = sh.clone();
+            std::thread::Builder::new().name("rb-video-watchdog".into()).spawn(move || {
+                while sh.running.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(500));
+                    if !sh.paused.load(Ordering::Relaxed) && sh.since_ok() > STALL {
+                        warn!("камера: немає кадрів {:.0} с — перезапуск", sh.since_ok().as_secs_f32());
+                        sh.set_problem("камера зависла — перезапускаю");
+                        restart_shared(&sh);
                     }
-                    if let Err(e) = capture_loop(&cfg, &frames, &stats, &running, &paused) {
-                        warn!("камера: {e:#}. Перезапуск через 2 с");
-                        std::thread::sleep(Duration::from_secs(2));
-                    }
                 }
-            })?
-        };
-        Ok(Self { frames, stats, paused, running, thread: Some(thread) })
+            })?;
+        }
+        Ok(Self { frames, stats, paused, sh })
     }
+
+    /// Перевідкрити камеру (кнопка в UI). Старий потік завершиться сам.
+    pub fn restart(&self) {
+        info!("камера: перезапуск на вимогу");
+        restart_shared(&self.sh);
+    }
+}
+
+fn restart_shared(sh: &Arc<Shared>) {
+    let gen = sh.gen.fetch_add(1, Ordering::SeqCst) + 1;
+    sh.stats.restarts.fetch_add(1, Ordering::Relaxed);
+    sh.stats.fps.store(0.0);
+    sh.touch();
+    spawn_worker(sh, gen, Duration::from_millis(500));
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::SeqCst);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.sh.running.store(false, Ordering::SeqCst);
     }
 }
 
@@ -291,13 +378,8 @@ fn pick_mode(modes: &[CameraMode], cfg: &CaptureConfig) -> Option<CameraMode> {
     modes.iter().min_by_key(|m| score(m)).cloned()
 }
 
-fn capture_loop(
-    cfg: &CaptureConfig,
-    slot: &FrameSlot,
-    stats: &CaptureStats,
-    running: &AtomicBool,
-    paused: &AtomicBool,
-) -> Result<()> {
+fn capture_loop(sh: &Shared, gen: u64) -> Result<()> {
+    let (cfg, slot, stats, paused) = (&sh.cfg, &*sh.frames, &*sh.stats, &*sh.paused);
     let (reader, name) = open_reader(cfg.camera.as_deref())?;
     let modes = list_modes(&reader);
     let mode = pick_mode(&modes, cfg).ok_or_else(|| anyhow!("камера не має відеорежимів"))?;
@@ -325,7 +407,7 @@ fn capture_loop(
     let mut seq = 0u64;
     let mut fps_t0 = Instant::now();
     let mut fps_n = 0u32;
-    while running.load(Ordering::Relaxed) {
+    while sh.alive(gen) {
         if paused.load(Ordering::Relaxed) {
             // Ніхто не дивиться — закриваємо камеру повністю (reader завершує джерело,
             // пристрій звільняється і світлодіод гасне). Відкриємо знову, щойно з'явиться глядач.
@@ -338,6 +420,10 @@ fn capture_loop(
         let mut sample: Option<IMFSample> = None;
         unsafe {
             reader.ReadSample(STREAM, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
+        }
+        if !sh.alive(gen) {
+            // Поки висіли в драйвері, нас замінив новий потік — нічого не публікуємо.
+            return Ok(());
         }
         if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
             bail!("помилка потоку камери (відключена?)");
@@ -376,6 +462,10 @@ fn capture_loop(
         // прев'ю і NV12 беруть лише RGB) — окремий прохід по 2 млн пікселів не потрібен.
 
         seq += 1;
+        sh.touch();
+        if seq == 1 {
+            sh.set_problem("");
+        }
         slot.publish(Frame { width: w, height: h, data, timestamp_hns: ts, captured_at, seq });
 
         fps_n += 1;

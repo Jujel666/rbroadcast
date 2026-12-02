@@ -98,6 +98,9 @@ pub struct VideoCfg {
     pub remove_color: [u8; 3],
     pub bg_image: Option<PathBuf>,
     pub vcam: bool,
+    pub mirror_h: bool,
+    pub mirror_v: bool,
+    pub auto_frame: bool,
 }
 
 impl Default for VideoCfg {
@@ -111,6 +114,9 @@ impl Default for VideoCfg {
             remove_color: [24, 24, 24],
             bg_image: None,
             vcam: true,
+            mirror_h: false,
+            mirror_v: false,
+            auto_frame: false,
         }
     }
 }

@@ -611,6 +611,13 @@ impl App {
                         }
                     });
                     ui.checkbox(&mut v.vcam, format!("Віртуальна камера «{}»", rb_vcam::CAMERA_NAME));
+                    ui.horizontal(|ui| {
+                        ui.label("Відзеркалити:");
+                        ui.toggle_value(&mut v.mirror_h, "по горизонталі");
+                        ui.toggle_value(&mut v.mirror_v, "по вертикалі");
+                    });
+                    ui.checkbox(&mut v.auto_frame, "Автозум — кадр стежить за обличчям")
+                        .on_hover_text("Плавно наближає й веде кадр за тобою (до ×2). Працює на тій самій нейромережі, що й фон.");
                 });
                 card(ui, "Фон", |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -684,6 +691,24 @@ impl App {
                     }
                     if light {
                         pill(ui, "ігровий режим: полегшено", WARN);
+                    }
+                    if let Some(cap) = &e.cap {
+                        let problem = cap.stats.problem.lock().unwrap().clone();
+                        if !problem.is_empty() {
+                            let text = if problem.contains("не знайдено") {
+                                "Windows не бачить камеру — перепідключи USB-кабель (програма підхопить її сама)".to_owned()
+                            } else {
+                                problem
+                            };
+                            ui.label(egui::RichText::new(text).small().color(BAD));
+                        }
+                        if ui
+                            .button("Перезапустити камеру")
+                            .on_hover_text("Перевідкрити веб-камеру, якщо картинка зависла або зникла")
+                            .clicked()
+                        {
+                            cap.restart();
+                        }
                     }
                     if let Some(vc) = &e.vcam {
                         let st = vc.state();
