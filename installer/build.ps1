@@ -24,7 +24,7 @@ Copy-Item $dmlSrc "$stage\DirectML.dll"
 $model = Join-Path $root "models\rvm_mobilenetv3_fp16.onnx"
 if (-not (Test-Path $model)) { throw "немає $model (див. README)" }
 Copy-Item $model "$stage\models\"
-Copy-Item README.md $stage
+Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE, THIRD-PARTY-NOTICES.txt, PRIVACY.md, CHANGELOG.md $stage
 
 $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
           "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1

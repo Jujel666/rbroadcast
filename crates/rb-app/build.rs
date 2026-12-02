@@ -7,7 +7,8 @@ fn main() {
         res.set("ProductName", "rbroadcast");
         res.set("FileDescription", "rbroadcast — noise removal and camera effects");
         res.set("CompanyName", "Jujel666");
-        res.set("LegalCopyright", "MIT OR Apache-2.0");
+        res.set("LegalCopyright", "© 2026 Jujel666. MIT OR Apache-2.0. Third-party notices: THIRD-PARTY-NOTICES.txt");
+        res.set("LegalTrademarks", "Not affiliated with NVIDIA Corporation");
         if let Err(e) = res.compile() {
             // Без значка програма все одно працює — не валимо збірку.
             println!("cargo:warning=не вдалося вбудувати значок: {e}");

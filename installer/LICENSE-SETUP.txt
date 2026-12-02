@@ -1,0 +1,25 @@
+rbroadcast — ліцензійні умови / License terms
+
+Copyright (c) 2026 Jujel666 and rbroadcast contributors.
+
+1. Програма rbroadcast (код) ліцензована на твій вибір за MIT або Apache-2.0.
+   Повні тексти: LICENSE-MIT і LICENSE-APACHE у теці програми.
+   rbroadcast is dual-licensed under MIT OR Apache-2.0 (see LICENSE-MIT, LICENSE-APACHE).
+
+2. Разом із програмою встановлюються сторонні компоненти з власними ліцензіями (THIRD-PARTY-NOTICES.txt):
+   - модель Robust Video Matting (models\rvm_mobilenetv3_fp16.onnx) — GNU GPL v3.0, вихідний код:
+     https://github.com/PeterL1n/RobustVideoMatting ;
+   - DirectML.dll — Microsoft Corporation, умови пакета Microsoft.AI.DirectML;
+   - ONNX Runtime, DeepFilterNet та бібліотеки Rust — MIT / Apache-2.0 та сумісні ліцензії.
+   The bundled RVM model is licensed under GPL-3.0; other components under the licenses listed in
+   THIRD-PARTY-NOTICES.txt.
+
+3. ВІДМОВА ВІД ГАРАНТІЙ. Програма надається «ЯК Є», без будь-яких гарантій, явних чи неявних, зокрема
+   гарантій придатності для певної мети. Автори не несуть відповідальності за будь-які збитки, пов'язані
+   з використанням програми. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+
+4. Конфіденційність: звук і відео обробляються лише на цьому комп'ютері й нікуди не надсилаються (PRIVACY.md).
+
+5. NVIDIA, Windows, Discord, OBS — торговельні марки їхніх власників. rbroadcast із ними не пов'язаний.
+
+Натискаючи «Приймаю», ти погоджуєшся з цими умовами.

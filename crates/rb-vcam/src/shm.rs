@@ -18,7 +18,8 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
+    CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP, FILE_MAP_ALL_ACCESS,
+    FILE_MAP_READ, FILE_MAP_WRITE,
     MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
 
@@ -63,19 +64,26 @@ pub struct Shared {
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
+/// Дозволи об'єкта пам'яті кадрів:
+/// SYSTEM, LOCAL SERVICE (служба Frame Server з нашою DLL) і адміністратори — повний доступ;
+/// інтерактивні користувачі (програма rbroadcast) — лише читання/запис вмісту.
+/// Мітка цілісності «середня» з NW+NR: процеси з низькою цілісністю (пісочниці браузерів тощо)
+/// не можуть ні читати кадри з камери, ні підміняти їх. `P` — без успадкування чужих ACE.
+pub const SDDL: PCWSTR = w!("D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NWNR;;;ME)");
+/// Права, з якими програма відкриває об'єкт (саме їх дає ACE для IU; FILE_MAP_ALL_ACCESS не дасть).
+const APP_ACCESS: FILE_MAP = FILE_MAP(FILE_MAP_READ.0 | FILE_MAP_WRITE.0);
+
 impl Shared {
-    /// Створює (або відкриває існуючий) об'єкт пам'яті з дозволами для всіх. Викликає DLL.
+    /// Створює (або відкриває існуючий) об'єкт пам'яті. Викликає DLL.
     pub fn create() -> windows::core::Result<Self> {
+        Self::create_named(SHM_NAME)
+    }
+
+    /// Те саме з довільною назвою (для тестів дозволів, щоб не зачепити справжню камеру).
+    pub fn create_named(name: PCWSTR) -> windows::core::Result<Self> {
         unsafe {
-            // Повний доступ: усі, SYSTEM, LOCAL SERVICE, адміністратори; низька мітка цілісності,
-            // щоб звичайна програма (середня цілісність) могла писати.
             let mut psd = PSECURITY_DESCRIPTOR::default();
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                w!("D:(A;;GA;;;WD)(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;BA)S:(ML;;NW;;;LW)"),
-                SDDL_REVISION_1,
-                &mut psd,
-                None,
-            )?;
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(SDDL, SDDL_REVISION_1, &mut psd, None)?;
             let sa = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: psd.0,
@@ -87,12 +95,12 @@ impl Shared {
                 PAGE_READWRITE,
                 0,
                 TOTAL_BYTES as u32,
-                SHM_NAME,
+                name,
             );
             // Дескриптор виділено через LocalAlloc — звільняємо (інакше витік на кожну спробу).
             let _ = LocalFree(Some(HLOCAL(psd.0)));
             let handle = handle?;
-            let s = Self::map(handle)?;
+            let s = Self::map(handle, FILE_MAP_ALL_ACCESS)?;
             let h = s.header_mut();
             if (*h).magic != MAGIC {
                 (*h).width = WIDTH;
@@ -107,14 +115,18 @@ impl Shared {
     /// Відкриває вже створений об'єкт. Викликає програма (поки камеру ніхто не відкрив —
     /// об'єкта ще немає, тоді просто пробуємо пізніше).
     pub fn open() -> windows::core::Result<Self> {
+        Self::open_named(SHM_NAME)
+    }
+
+    pub fn open_named(name: PCWSTR) -> windows::core::Result<Self> {
         unsafe {
-            let handle = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, SHM_NAME)?;
-            Self::map(handle)
+            let handle = OpenFileMappingW(APP_ACCESS.0, false, name)?;
+            Self::map(handle, APP_ACCESS)
         }
     }
 
-    unsafe fn map(handle: HANDLE) -> windows::core::Result<Self> {
-        let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, TOTAL_BYTES) };
+    unsafe fn map(handle: HANDLE, access: FILE_MAP) -> windows::core::Result<Self> {
+        let view = unsafe { MapViewOfFile(handle, access, 0, 0, TOTAL_BYTES) };
         if view.Value.is_null() {
             let e = windows::core::Error::from_thread();
             unsafe {

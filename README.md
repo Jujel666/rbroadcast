@@ -148,3 +148,22 @@ Intel Haswell 2013+ / AMD Ryzen); для старіших процесорів �
 ~1.3 мс, конвертація в NV12 ~1.9 мс
 (`cargo test -p rb-video --release bench_ -- --ignored --nocapture --test-threads=1`).
 Апаратне декодування MJPEG через MF (`RB_CAM_HW=1`) на цій системі зависає, тому вимкнене.
+
+## Ліцензія
+
+Код rbroadcast — на вибір **MIT** ([LICENSE-MIT](LICENSE-MIT)) або **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)).
+
+Вкладені сторонні компоненти мають власні ліцензії, повний перелік і тексти — у [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+Зверни увагу: модель **RVM** (`rvm_mobilenetv3_*.onnx`) поширюється під **GPL-3.0**
+([PeterL1n/RobustVideoMatting](https://github.com/PeterL1n/RobustVideoMatting)). Інсталятор вкладає її без змін
+окремим файлом. Якщо поширюєш rbroadcast разом із моделлю, дотримуйся умов GPL-3.0 щодо неї.
+
+Конфіденційність — [PRIVACY.md](PRIVACY.md), повідомлення про вразливості — [SECURITY.md](SECURITY.md), зміни — [CHANGELOG.md](CHANGELOG.md).
+
+## Торговельні марки та застереження
+
+NVIDIA і NVIDIA Broadcast — торговельні марки NVIDIA Corporation; Windows і DirectML — Microsoft Corporation;
+Discord, OBS Studio, VB-Audio — їхніх власників. rbroadcast — незалежний проект, не пов'язаний із цими компаніями
+і не схвалений ними. Назви вжито лише для опису сумісності та призначення.
+
+Програма надається «як є», без жодних гарантій (див. розділ 7 Apache-2.0 / текст MIT).

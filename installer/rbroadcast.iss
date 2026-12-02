@@ -1,6 +1,6 @@
 ﻿; Інсталятор rbroadcast (Inno Setup 6). Збирається скриптом installer\build.ps1.
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.1.1"
 #endif
 
 [Setup]
@@ -10,6 +10,15 @@ AppVersion={#AppVersion}
 AppVerName=rbroadcast {#AppVersion}
 AppPublisher=Jujel666
 AppPublisherURL=https://github.com/Jujel666/rbroadcast
+AppSupportURL=https://github.com/Jujel666/rbroadcast/issues
+AppCopyright=Copyright (c) 2026 Jujel666. MIT OR Apache-2.0
+LicenseFile=LICENSE-SETUP.txt
+VersionInfoVersion={#AppVersion}
+VersionInfoCompany=Jujel666
+VersionInfoDescription=rbroadcast setup
+VersionInfoCopyright=Copyright (c) 2026 Jujel666
+VersionInfoProductName=rbroadcast
+VersionInfoProductVersion={#AppVersion}
 DefaultDirName={autopf}\rbroadcast
 DisableProgramGroupPage=yes
 OutputDir=..\dist
@@ -38,6 +47,11 @@ Name: "autostart"; Description: "Запускати разом з Windows (у т
 [Files]
 Source: "stage\rbroadcast.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "stage\DirectML.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "stage\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
+Source: "stage\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "stage\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "stage\PRIVACY.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "stage\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 ; DLL віртуальної камери: реєструється як COM-сервер; якщо зайнята службою Frame Server — заміниться після перезавантаження
 Source: "stage\rb_vcam.dll"; DestDir: "{app}"; Flags: ignoreversion regserver restartreplace uninsrestartdelete
 Source: "stage\models\*"; DestDir: "{app}\models"; Flags: ignoreversion
