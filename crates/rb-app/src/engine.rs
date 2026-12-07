@@ -30,6 +30,7 @@ pub struct Engine {
     pub game: GameMonitor,
     model: Option<PathBuf>,
     pub errors: Vec<String>,
+    health: AudioHealth,
 }
 
 impl Engine {
@@ -48,6 +49,7 @@ impl Engine {
             game: GameMonitor::start(),
             model,
             errors: Vec::new(),
+            health: AudioHealth::default(),
         }
     }
 
@@ -175,6 +177,9 @@ impl Engine {
 
     /// Викликається регулярно: підхоплює зміни ігрового режиму без зміни конфігу.
     pub fn tick(&mut self, cfg: &Config, window_visible: bool) {
+        if self.audio.is_some() {
+            self.health.tick(&self.audio_ctl);
+        }
         let light = self.game.is_light(cfg.general.game_mode);
         self.fx_settings.infer_scale.store(if light { 2 } else { 1 }, Ordering::Relaxed);
         let watched = window_visible || self.vcam.as_ref().is_some_and(|v| v.client_active());
@@ -195,5 +200,54 @@ impl Engine {
 
     pub fn audio_running(&self) -> bool {
         self.audio.is_some()
+    }
+}
+
+/// Раз на хвилину пише в журнал збої звуку, якщо вони були: за цим видно, чи спотворення
+/// голосу збігається з недобором буфера, розривами від мікрофона або браком процесора.
+struct AudioHealth {
+    at: std::time::Instant,
+    seen: [u64; 5],
+}
+
+impl Default for AudioHealth {
+    fn default() -> Self {
+        Self { at: std::time::Instant::now(), seen: [0; 5] }
+    }
+}
+
+impl AudioHealth {
+    const PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
+    /// Обробка кадру 10 мс довша за це — потік звуку не встигає.
+    const SLOW_US: f32 = 6000.0;
+
+    fn tick(&mut self, c: &AudioControls) {
+        if self.at.elapsed() < Self::PERIOD {
+            return;
+        }
+        self.at = std::time::Instant::now();
+        let now = [
+            c.underruns.load(Ordering::Relaxed),
+            c.overflows.load(Ordering::Relaxed),
+            c.discontinuities.load(Ordering::Relaxed),
+            c.clipped.load(Ordering::Relaxed),
+            c.drift_corrections.load(Ordering::Relaxed),
+        ];
+        let d: Vec<u64> = now.iter().zip(self.seen).map(|(n, s)| n.saturating_sub(s)).collect();
+        self.seen = now;
+        let max_us = c.dsp_max_us.load();
+        c.dsp_max_us.store(0.0);
+        // Корекції затримки — штатна річ; пишемо їх лише разом зі справжніми збоями.
+        if d[..4].iter().any(|&x| x > 0) || max_us > Self::SLOW_US {
+            log::warn!(
+                "звук за хвилину: недобори {}, переповнення {}, розриви мікрофона {}, перевантаження входу {} кадрів,                  корекції затримки {}, найдовша обробка {:.1} мс",
+                d[0],
+                d[1],
+                d[2],
+                d[3],
+                d[4],
+                max_us / 1000.0
+            );
+        }
     }
 }

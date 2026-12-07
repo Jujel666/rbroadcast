@@ -444,9 +444,122 @@ impl LookaheadLimiter {
     }
 }
 
+/// Плавна зміна швидкості відтворення (кубічна інтерполяція Catmull-Rom).
+///
+/// Потрібна, щоб підганяти затримку звуку (дрейф годинників, синхронізація з відео) без
+/// викидання чи повтору семплів: ті дають клацання з частотою корекції, і голос звучить
+/// «роботизовано». Тут висота тону зсувається на частки відсотка — це нечутно.
+/// Коли корекція не потрібна, фаза повертається до цілої і вихід біт-у-біт дорівнює входу.
+#[derive(Clone, Debug, Default)]
+pub struct Varispeed {
+    h: [f32; 4],
+    /// Позиція між `h[1]` і `h[2]`, 0..1.
+    t: f32,
+    dir: f32,
+}
+
+impl Varispeed {
+    /// Швидкість повернення фази до цілої після корекції.
+    const SETTLE: f32 = 0.0005;
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Видає один семпл. `offset` — відхилення швидкості: +0.003 = на 0.3% швидше
+    /// (кільце спорожнюється), 0 = без корекції. `pop` бере наступний вхідний семпл;
+    /// `None` (вхід порожній) повертається назовні.
+    #[inline]
+    pub fn next(&mut self, offset: f32, mut pop: impl FnMut() -> Option<f32>) -> Option<f32> {
+        let settling = offset == 0.0 && self.t != 0.0;
+        let r = if settling {
+            Self::SETTLE.copysign(self.dir)
+        } else {
+            if offset != 0.0 {
+                self.dir = offset;
+            }
+            offset
+        };
+        let mut t = self.t + 1.0 + r;
+        if settling {
+            // Дійшли до цілої фази — фіксуємо її точно.
+            if r > 0.0 && t >= 2.0 {
+                t = 2.0;
+            } else if r < 0.0 && t <= 1.0 {
+                t = 1.0;
+            }
+        }
+        while t >= 1.0 {
+            let s = pop()?;
+            self.h = [self.h[1], self.h[2], self.h[3], s];
+            t -= 1.0;
+        }
+        self.t = t;
+        let [p0, p1, p2, p3] = self.h;
+        if t == 0.0 {
+            return Some(p1);
+        }
+        Some(p1 + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0))))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Частка енергії поза основним тоном після зміни швидкості, dB.
+    fn varispeed_spur_db(offset: f32) -> f32 {
+        let sr = 48_000.0;
+        let f = 1000.0;
+        let mut i = 0usize;
+        let mut v = Varispeed::default();
+        let out: Vec<f32> = (0..48_000)
+            .map(|_| {
+                v.next(offset, || {
+                    i += 1;
+                    Some(0.5 * (2.0 * PI * f * i as f32 / sr).sin())
+                })
+                .unwrap()
+            })
+            .collect();
+        // Тон на виході має частоту f·(1+offset); віднімаємо його проєкцію.
+        let fo = f * (1.0 + offset);
+        let tail = &out[4800..];
+        let (mut re, mut im, mut pow) = (0.0f64, 0.0f64, 0.0f64);
+        for (n, y) in tail.iter().enumerate() {
+            let ph = 2.0 * std::f64::consts::PI * fo as f64 * n as f64 / sr as f64;
+            re += *y as f64 * ph.cos();
+            im += *y as f64 * ph.sin();
+            pow += (*y as f64).powi(2);
+        }
+        let m = tail.len() as f64;
+        let tone = 2.0 * (re * re + im * im) / m;
+        (10.0 * ((pow - tone).max(1e-12) / pow).log10()) as f32
+    }
+
+    #[test]
+    fn varispeed_is_clean_and_bit_exact_at_rest() {
+        // Корекція швидкості не додає чутних призвуків.
+        assert!(varispeed_spur_db(0.003) < -55.0, "{}", varispeed_spur_db(0.003));
+        assert!(varispeed_spur_db(-0.003) < -55.0, "{}", varispeed_spur_db(-0.003));
+        // Після корекції фаза повертається до цілої: вихід точно дорівнює входу із затримкою 2.
+        let mut v = Varispeed::default();
+        let mut i = 0f32;
+        let mut pop = || {
+            i += 1.0;
+            Some(i)
+        };
+        for _ in 0..1000 {
+            v.next(0.003, &mut pop);
+        }
+        for _ in 0..5000 {
+            v.next(0.0, &mut pop);
+        }
+        let a = v.next(0.0, &mut pop).unwrap();
+        let b = v.next(0.0, &mut pop).unwrap();
+        assert_eq!(a.fract(), 0.0);
+        assert_eq!(b - a, 1.0);
+    }
 
     #[test]
     fn lookahead_limiter_holds_ceiling() {

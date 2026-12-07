@@ -551,6 +551,26 @@ impl App {
                     .small()
                     .weak(),
                 );
+                ui.add_space(4.0);
+                if ui
+                    .button("Зберегти останні 30 с звуку")
+                    .on_hover_text(
+                        "Якщо голос щойно спотворився — натисни. Збережуться два файли: сирий мікрофон і готовий                          вихід. Спотворення вже в мікрофоні — винен мікрофон/USB, лише у виході — програма.",
+                    )
+                    .clicked()
+                {
+                    let dir = crate::config::path().with_file_name("diag");
+                    let secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    self.status = match rb_audio::diag::save(&c, &dir, &format!("voice_{secs}")) {
+                        Ok((mic, _)) => {
+                            log::info!("діагностика звуку збережена: {}", mic.display());
+                            format!("Збережено в {}", dir.display())
+                        }
+                        Err(e) => format!("Не вдалося зберегти: {e:#}"),
+                    };
+                }
             });
 
             card(ui, "Стиль голосу", |ui| {

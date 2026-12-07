@@ -148,11 +148,20 @@ fn main() {
     if (gui_mode && !cfg!(debug_assertions)) || !has_console {
         let path = config::path().with_file_name("rbroadcast.log");
         let _ = std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
+        // Журнал попереднього запуску зберігаємо: після збою чи перезапуску в ньому причина.
+        let _ = std::fs::rename(&path, path.with_extension("old.log"));
         if let Ok(f) = std::fs::File::create(&path) {
             logger.target(env_logger::Target::Pipe(Box::new(f)));
         }
     }
     logger.init();
+    // Паніка в будь-якому потоці потрапляє в журнал (у GUI-програми немає консолі).
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        log::error!("паніка в потоці «{}»: {info}", thread.name().unwrap_or("?"));
+        default_hook(info);
+    }));
     opt_out_power_throttling();
 
     let result = match cli.cmd {

@@ -28,7 +28,8 @@ use wasapi::{Direction, SampleType, StreamMode, WaveFormat};
 
 use crate::denoise::Denoiser;
 use crate::devices::find_device;
-use crate::dsp::{Biquad, LookaheadLimiter};
+use crate::diag::Tap;
+use crate::dsp::{Biquad, LookaheadLimiter, Varispeed};
 use crate::voice::VoiceChain;
 
 const SR: usize = 48_000;
@@ -76,7 +77,19 @@ pub struct AudioControls {
     /// Час обробки останнього кадру DeepFilterNet, мкс.
     pub dsp_time_us: AtomicF32,
     pub underruns: AtomicU64,
+    /// Скільки разів вмикалась корекція затримки (дрейф годинників, синхронізація з відео).
     pub drift_corrections: AtomicU64,
+    /// Кадри, викинуті через переповнене кільце (вихід не забирає звук).
+    pub overflows: AtomicU64,
+    /// Розриви в даних мікрофона, про які повідомив Windows (USB/драйвер/брак CPU).
+    pub discontinuities: AtomicU64,
+    /// Кадри, де мікрофон вперся в максимум (перевантаження входу).
+    pub clipped: AtomicU64,
+    /// Найдовша обробка кадру з моменту останнього скидання, мкс.
+    pub dsp_max_us: AtomicF32,
+    /// Останні секунди сирого мікрофона / готового виходу — для діагностики спотворень.
+    pub diag_mic: Tap,
+    pub diag_out: Tap,
     // --- синхронізація з відео ---
     /// Автоматично затримувати звук під відео віртуальної камери.
     pub av_sync_auto: AtomicBool,
@@ -122,6 +135,12 @@ impl Default for AudioControls {
             dsp_time_us: AtomicF32::new(0.0),
             underruns: AtomicU64::new(0),
             drift_corrections: AtomicU64::new(0),
+            overflows: AtomicU64::new(0),
+            discontinuities: AtomicU64::new(0),
+            clipped: AtomicU64::new(0),
+            dsp_max_us: AtomicF32::new(0.0),
+            diag_mic: Tap::default(),
+            diag_out: Tap::default(),
             av_sync_auto: AtomicBool::new(true),
             av_offset_ms: AtomicF32::new(0.0),
             video_latency_ms: Arc::new(AtomicF32::new(0.0)),
@@ -306,6 +325,8 @@ fn capture_loop(
     const SAMPLE_HNS: f64 = 10_000_000.0 / SR as f64;
 
     client.start_stream()?;
+    // Перший пакет після старту завжди позначений розривом — його не рахуємо.
+    let started = std::time::Instant::now();
     while running.load(Ordering::Relaxed) {
         event
             .wait_for_event(1000)
@@ -320,6 +341,9 @@ fn capture_loop(
                 raw.resize(need, 0);
             }
             let (got, info) = cap.read_from_device(&mut raw[..need])?;
+            if info.flags.data_discontinuity && started.elapsed() > Duration::from_secs(1) {
+                ctl.discontinuities.fetch_add(1, Ordering::Relaxed);
+            }
             if info.timestamp > 0 && got > 0 {
                 acc_end_qpc = info.timestamp as f64 + (got - 1) as f64 * SAMPLE_HNS;
             }
@@ -337,6 +361,8 @@ fn capture_loop(
             if prod.slots() >= hop {
                 let chunk = prod.write_chunk_uninit(hop)?;
                 chunk.fill_from_iter(frame.iter().copied());
+            } else {
+                ctl.overflows.fetch_add(1, Ordering::Relaxed);
             }
             if acc_end_qpc > 0.0 {
                 let age = ((rb_core::qpc_100ns() as f64 - hop_end) / 10_000.0) as f32;
@@ -369,7 +395,12 @@ fn process_frame(
     limiter: &mut LookaheadLimiter,
     frame: &mut [f32],
 ) -> Result<()> {
-    ctl.input_peak.store(peak(frame));
+    let in_peak = peak(frame);
+    ctl.input_peak.store(in_peak);
+    if in_peak >= 0.99 {
+        ctl.clipped.fetch_add(1, Ordering::Relaxed);
+    }
+    ctl.diag_mic.push(frame);
 
     if ctl.highpass_enabled.load(Ordering::Relaxed) {
         for s in frame.iter_mut() {
@@ -382,7 +413,11 @@ fn process_frame(
         denoiser.natural = ctl.natural.load();
         let t = std::time::Instant::now();
         denoiser.process_hop(frame)?;
-        ctl.dsp_time_us.store(t.elapsed().as_secs_f32() * 1e6);
+        let us = t.elapsed().as_secs_f32() * 1e6;
+        ctl.dsp_time_us.store(us);
+        if us > ctl.dsp_max_us.load() {
+            ctl.dsp_max_us.store(us);
+        }
         ctl.lsnr_db.store(denoiser.last_lsnr);
         Some(denoiser.last_lsnr)
     } else {
@@ -436,11 +471,17 @@ fn render_loop(
     let mut target_ms = base_ms; // поточна (згладжена) ціль заповнення кільця
     let mut fill_ema: Option<f32> = None;
     let mut correcting = false;
-    let mut step = 0usize;
-    let mut last = 0f32;
+    let mut rate = 0f32; // поточне відхилення швидкості відтворення
+    let mut vs = Varispeed::default();
     let mut primed = false;
+    let mut fade = 0f32; // плавний вхід після тиші — без клацання
     let mut out: Vec<u8> = Vec::new();
+    let mut mono: Vec<f32> = Vec::new();
     let ms_to_samples = SR as f32 / 1000.0;
+    /// Найбільше відхилення швидкості під час мови (0.3% ≈ 5 центів — нечутно) і в паузах.
+    const RATE_SPEECH: f32 = 0.003;
+    const RATE_PAUSE: f32 = 0.02;
+    const FADE_STEP: f32 = 1.0 / 240.0; // 5 мс
 
     // Старі дані в кільці після перезапуску потоку нам не потрібні.
     let stale = cons.slots();
@@ -459,10 +500,13 @@ fn render_loop(
         }
         out.clear();
         out.reserve(n * CH * 4);
+        mono.clear();
+        mono.reserve(n);
 
         // --- ціль заповнення кільця ---
         let fill = cons.slots() as f32;
         let fe = fill_ema.map_or(fill, |e| e + (fill - e) * 0.1);
+        fill_ema = Some(fe);
         let padding_ms = client.get_current_padding().unwrap_or(0) as f32 / ms_to_samples;
         // Затримка звуку без кільця: мікрофон→обробка, алгоритми, буфер виходу.
         let fixed_ms = ctl.capture_age_ms.load() + ctl.algo_delay_ms.load() + padding_ms;
@@ -473,78 +517,62 @@ fn render_loop(
         } else {
             base_ms + offset
         };
-        // Згладжування ~0.5 с: ціль не «смикається» від шуму вимірювань.
-        target_ms += (want.clamp(base_ms, 700.0) - target_ms) * 0.02;
+        // Згладжування ~2 с: ціль не «смикається» від шуму вимірювань затримки відео.
+        target_ms += (want.clamp(base_ms, 700.0) - target_ms) * 0.005;
         let target = target_ms * ms_to_samples;
-        let mut err = fe - target;
+        let err_ms = (fe - target) / ms_to_samples;
         ctl.sync_delay_ms.store(target_ms - base_ms);
         ctl.audio_latency_ms.store(fixed_ms + fe / ms_to_samples);
 
-        // Гістерезис: починаємо коригувати від 3 мс розбіжності, зупиняємось біля 1 мс.
-        if err.abs() > 3.0 * ms_to_samples {
+        // Гістерезис: починаємо коригувати від 3 мс розбіжності, зупиняємось біля 0.5 мс.
+        if !correcting && err_ms.abs() > 3.0 {
             correcting = true;
+            ctl.drift_corrections.fetch_add(1, Ordering::Relaxed);
+        } else if correcting && err_ms.abs() < 0.5 {
+            correcting = false;
         }
-        // Під час мови — 1 семпл на 100 (≈ 5 мс/с), у паузах — 1 на 12 (≈ 80 мс/с).
-        let interval = if ctl.speech.load(Ordering::Relaxed) { 100 } else { 12 };
+        // Затримку підганяємо плавною зміною швидкості, пропорційно розбіжності:
+        // під час мови не більш як на 0.3% (3 мс/с), у паузах — до 2% (20 мс/с).
+        if correcting && primed {
+            let max = if ctl.speech.load(Ordering::Relaxed) { RATE_SPEECH } else { RATE_PAUSE };
+            let want_rate = (err_ms / 1000.0).clamp(-max, max);
+            rate += (want_rate - rate) * 0.2;
+        } else {
+            rate = 0.0;
+        }
 
-        let avail = cons.slots();
-        if !primed && avail as f32 >= target {
+        if !primed && cons.slots() as f32 >= target {
             primed = true;
+            fade = 0.0;
+            vs.reset();
         }
 
-        let mut fe = fe;
         for _ in 0..n {
             let s = if primed {
-                let mut repeat = false;
-                if correcting {
-                    step += 1;
-                    if step >= interval {
-                        step = 0;
-                        if err > 0.0 {
-                            // Звук запізнюється більше, ніж треба — викидаємо семпл.
-                            if cons.pop().is_ok() {
-                                fe -= 1.0;
-                                err -= 1.0;
-                            }
-                        } else {
-                            // Треба більше затримки — повторюємо попередній семпл.
-                            repeat = true;
-                            fe += 1.0;
-                            err += 1.0;
-                        }
-                        ctl.drift_corrections.fetch_add(1, Ordering::Relaxed);
-                        if err.abs() < ms_to_samples {
-                            correcting = false;
-                        }
+                match vs.next(rate, || cons.pop().ok()) {
+                    Some(v) => {
+                        fade = (fade + FADE_STEP).min(1.0);
+                        v * fade
                     }
-                }
-                if repeat {
-                    last
-                } else {
-                    match cons.pop() {
-                        Ok(v) => {
-                            last = v;
-                            v
-                        }
-                        Err(_) => {
-                            // Недобір: глушимо до наступного накопичення буфера.
-                            primed = false;
-                            ctl.underruns.fetch_add(1, Ordering::Relaxed);
-                            last = 0.0;
-                            0.0
-                        }
+                    None => {
+                        // Недобір: глушимо до наступного накопичення буфера.
+                        primed = false;
+                        rate = 0.0;
+                        ctl.underruns.fetch_add(1, Ordering::Relaxed);
+                        0.0
                     }
                 }
             } else {
                 0.0
             };
+            mono.push(s);
             let b = s.to_le_bytes();
             for _ in 0..CH {
                 out.extend_from_slice(&b);
             }
         }
-        fill_ema = Some(fe);
         rc.write_to_device(&out, None)?;
+        ctl.diag_out.push(&mono);
     }
     client.stop_stream()?;
     Ok(())

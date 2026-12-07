@@ -3822,7 +3822,7 @@ dependencies = [
 
 [[package]]
 name = "rb-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -3847,7 +3847,7 @@ dependencies = [
 
 [[package]]
 name = "rb-audio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "deep_filter",
@@ -3865,11 +3865,11 @@ dependencies = [
 
 [[package]]
 name = "rb-core"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "rb-infer"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "ort",
@@ -3877,7 +3877,7 @@ dependencies = [
 
 [[package]]
 name = "rb-vcam"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rayon",
  "windows",
@@ -3886,7 +3886,7 @@ dependencies = [
 
 [[package]]
 name = "rb-video"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "half",
