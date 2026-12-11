@@ -34,3 +34,9 @@ debug = 1
 # Аудіо/DSP код має бути швидким навіть у debug-збірці
 [profile.dev.package."*"]
 opt-level = 3
+
+# tract-core 0.21.4 у debug перевіряє граф після компактування (`#[cfg(debug_assertions)]`
+# у model/graph.rs) і відкидає модель DeepFilterNet3 через дубль імені вузла
+# (`/convt3/Conv.bias`). У release перевірки немає, модель працює; вимикаємо її і в debug.
+[profile.dev.package.tract-core]
+debug-assertions = false
